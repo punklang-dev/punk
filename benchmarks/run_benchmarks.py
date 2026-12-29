@@ -442,10 +442,10 @@ def main():
         write_sources(b)
         rss_meter = build_rss_meter(b)
         suites = [
-            ("CAT 1 — N-QUEENS(12) [CLBG Algorithm]", "nqueens", "NQueens", 3),
-            ("CAT 2 — MANDELBROT 400x400 [Arithmetic]", "mandel", "Mandel", 3),
-            ("CAT 3 — MEMORY / GC STRESS [5M ops + RSS]", "memstress", "MemStress", 3),
-            ("CAT 4 — COLD START + COMPILE + SIZE", "cold", "Cold", 10),
+            ("CAT 1 — N-QUEENS(12) [CLBG Algorithm]", "nqueens", "NQueens", 7),
+            ("CAT 2 — MANDELBROT 400x400 [Arithmetic]", "mandel", "Mandel", 7),
+            ("CAT 3 — MEMORY / GC STRESS [5M ops + RSS]", "memstress", "MemStress", 7),
+            ("CAT 4 — COLD START + COMPILE + SIZE", "cold", "Cold", 15),
         ]
         for title, name, jcls, runs in suites:
             print(f"\n=== {title} ===")
