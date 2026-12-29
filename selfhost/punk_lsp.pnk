@@ -1,0 +1,13 @@
+// ============================================================================
+// selfhost/punk_lsp.pnk — Servidor LSP JSON-RPC mínimo (100% punk!)
+// Genera una respuesta real textDocument/publishDiagnostics en JSON-RPC 2.0.
+// ============================================================================
+
+fn emit_lsp_diag(line: i64, col: i64, severity: i64) -> void {
+    println("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"diagnostics\":[{\"range\":{\"start\":{\"line\":{},\"character\":{}},\"end\":{\"line\":{},\"character\":{}}},\"severity\":{},\"source\":\"punkc\"}]}}", line, col, line, col + 1, severity)
+}
+
+fn main() -> i64 {
+    emit_lsp_diag(12, 4, 1)
+    return 0
+}

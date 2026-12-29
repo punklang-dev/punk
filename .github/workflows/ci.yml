@@ -1,0 +1,26 @@
+name: punk CI (100% self-hosted)
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run 19 self-hosted suites + differential test + fixed-point bootstrap
+        run: ./verify.sh
+      - name: Parallel multi-core module compilation
+        run: ./examples/verify_par.sh
+      - name: Reproducible build verification
+        run: |
+          ./punk examples/verify_all.pnk /tmp/ci_a
+          ./punk examples/verify_all.pnk /tmp/ci_b
+          cmp /tmp/ci_a /tmp/ci_b
+          rm -f /tmp/ci_a /tmp/ci_b
+      - name: Live stdio LSP JSON-RPC 2.0 handshake test
+        run: |
+          ./punk selfhost/punk_lsp_stdio.pnk /tmp/punk_lsp
+          printf 'Content-Length: 46\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize"}Content-Length: 44\r\n\r\n{"jsonrpc":"2.0","id":2,"method":"shutdown"}' | /tmp/punk_lsp | grep -q '"punk-lsp"'
+          rm -f /tmp/punk_lsp

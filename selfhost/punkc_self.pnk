@@ -1,0 +1,662 @@
+// ============================================================================
+// punkc_self.pnk v0.2 — Compilador SELF-HOSTED completo (escrito 100% en punk!)
+// Soporta:
+//   - Variables locales: let [mut] x = expr
+//   - Asignación: x = expr
+//   - Expresiones: +, -, *, /, %, ==, !=, <, <=, >, >=, -unario, (...)
+//   - Control de flujo: if / else, while (con parcheo real rel32 x86-64!)
+//   - return expr
+//   - Comentarios //
+// Emite directamente un ejecutable ELF64 nativo x86-64 byte a byte.
+// CERO C, CERO Rust, CERO LLVM, CERO as, CERO ld, CERO libc.
+// ============================================================================
+
+struct Compiler {
+    pos: i64,
+    len: i64,
+    var_count: i64,
+    failed: i64,
+}
+
+fn emit_u8(buf: &mut VecI64, v: i64) -> void {
+    vec_push(buf, v)
+}
+
+fn emit_u16(buf: &mut VecI64, v: i64) -> void {
+    let x = v
+    vec_push(buf, x % 256)
+    vec_push(buf, (x / 256) % 256)
+}
+
+fn emit_i32(buf: &mut VecI64, v: i64) -> void {
+    let mut x = v
+    if x < 0 {
+        x = x + 4294967296
+    }
+    for i in 0..4 {
+        vec_push(buf, x % 256)
+        x = x / 256
+    }
+}
+
+fn patch_i32(buf: &mut VecI64, at: i64, v: i64) -> void {
+    let mut x = v
+    if x < 0 {
+        x = x + 4294967296
+    }
+    for i in 0..4 {
+        vec_set(buf, at + i, x % 256)
+        x = x / 256
+    }
+}
+
+fn emit_u64(buf: &mut VecI64, v: i64) -> void {
+    let mut x = v
+    if x < 0 {
+        // Dos bytes altos para negativos: emitimos 4 bajos y 4 altos con complemento
+        let lo = x % 4294967296
+        let mut lx = lo
+        if lx < 0 {
+            lx = lx + 4294967296
+        }
+        emit_i32(buf, lx)
+        emit_i32(buf, -1)
+        return
+    }
+    for i in 0..8 {
+        vec_push(buf, x % 256)
+        x = x / 256
+    }
+}
+
+fn is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn is_alpha(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn is_alnum(c: i64) -> bool {
+    return is_alpha(c) || is_digit(c)
+}
+
+fn skip_ws(src: &VecI64, c: &mut Compiler) -> void {
+    while c.pos < c.len {
+        let ch = vec_get(src, c.pos)
+        if is_ws(ch) {
+            c.pos += 1
+        } else if ch == 47 && c.pos + 1 < c.len && vec_get(src, c.pos + 1) == 47 {
+            while c.pos < c.len && vec_get(src, c.pos) != 10 {
+                c.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn read_ident_hash(src: &VecI64, c: &mut Compiler) -> i64 {
+    skip_ws(src, c)
+    let mut h: i64 = 17
+    while c.pos < c.len && is_alnum(vec_get(src, c.pos)) {
+        h = (h * 131 + vec_get(src, c.pos)) % 1000000007
+        c.pos += 1
+    }
+    return h
+}
+
+fn find_var(vars: &VecI64, h: i64) -> i64 {
+    let n = vec_len(vars)
+    for i in 0..n {
+        if vec_get(vars, i) == h {
+            return i
+        }
+    }
+    return -1
+}
+
+fn define_var(vars: &mut VecI64, c: &mut Compiler, h: i64) -> i64 {
+    let id = c.var_count
+    vec_push(vars, h)
+    c.var_count += 1
+    return id
+}
+
+fn slot_disp(id: i64) -> i64 {
+    return -(id + 1) * 8
+}
+
+// Emite: mov [rbp + disp32], rax
+fn emit_store_slot(code: &mut VecI64, id: i64) -> void {
+    emit_u8(code, 72)   // 0x48
+    emit_u8(code, 137)  // 0x89
+    emit_u8(code, 133)  // 0x85
+    emit_i32(code, slot_disp(id))
+}
+
+// Emite: mov rax, [rbp + disp32]
+fn emit_load_slot(code: &mut VecI64, id: i64) -> void {
+    emit_u8(code, 72)   // 0x48
+    emit_u8(code, 139)  // 0x8B
+    emit_u8(code, 133)  // 0x85
+    emit_i32(code, slot_disp(id))
+}
+
+// Busca la primera '{' de fn main()
+fn seek_main_body(src: &VecI64, c: &mut Compiler) -> bool {
+    while c.pos < c.len {
+        if vec_get(src, c.pos) == 123 { // '{'
+            c.pos += 1
+            return true
+        }
+        c.pos += 1
+    }
+    return false
+}
+
+fn hash_let() -> i64 {
+    // "let" = 108, 101, 116
+    let mut h: i64 = 17
+    h = (h * 131 + 108) % 1000000007
+    h = (h * 131 + 101) % 1000000007
+    h = (h * 131 + 116) % 1000000007
+    return h
+}
+
+fn hash_mut() -> i64 {
+    // "mut" = 109, 117, 116
+    let mut h: i64 = 17
+    h = (h * 131 + 109) % 1000000007
+    h = (h * 131 + 117) % 1000000007
+    h = (h * 131 + 116) % 1000000007
+    return h
+}
+
+fn hash_if() -> i64 {
+    // "if" = 105, 102
+    let mut h: i64 = 17
+    h = (h * 131 + 105) % 1000000007
+    h = (h * 131 + 102) % 1000000007
+    return h
+}
+
+fn hash_else() -> i64 {
+    // "else" = 101, 108, 115, 101
+    let mut h: i64 = 17
+    h = (h * 131 + 101) % 1000000007
+    h = (h * 131 + 108) % 1000000007
+    h = (h * 131 + 115) % 1000000007
+    h = (h * 131 + 101) % 1000000007
+    return h
+}
+
+fn hash_while() -> i64 {
+    // "while" = 119, 104, 105, 108, 101
+    let mut h: i64 = 17
+    h = (h * 131 + 119) % 1000000007
+    h = (h * 131 + 104) % 1000000007
+    h = (h * 131 + 105) % 1000000007
+    h = (h * 131 + 108) % 1000000007
+    h = (h * 131 + 101) % 1000000007
+    return h
+}
+
+fn hash_return() -> i64 {
+    // "return" = 114, 101, 116, 117, 114, 110
+    let mut h: i64 = 17
+    h = (h * 131 + 114) % 1000000007
+    h = (h * 131 + 101) % 1000000007
+    h = (h * 131 + 116) % 1000000007
+    h = (h * 131 + 117) % 1000000007
+    h = (h * 131 + 114) % 1000000007
+    h = (h * 131 + 110) % 1000000007
+    return h
+}
+
+fn compile_expr(src: &VecI64, c: &mut Compiler, vars: &VecI64, code: &mut VecI64) -> void {
+    compile_cmp(src, c, vars, code)
+}
+
+fn emit_bin_prologue(code: &mut VecI64) -> void {
+    emit_u8(code, 72)   // 0x48
+    emit_u8(code, 137)  // 0x89
+    emit_u8(code, 193)  // 0xC1  mov rcx, rax
+    emit_u8(code, 88)   // 0x58  pop rax
+}
+
+fn emit_cmp_tail(code: &mut VecI64, cc: i64) -> void {
+    emit_u8(code, 72)   // 0x48
+    emit_u8(code, 57)   // 0x39
+    emit_u8(code, 200)  // 0xC8  cmp rax, rcx
+    emit_u8(code, 15)   // 0x0F
+    emit_u8(code, cc)   // 0x94..0x9F setcc al
+    emit_u8(code, 192)  // 0xC0
+    emit_u8(code, 72)   // 0x48
+    emit_u8(code, 15)   // 0x0F
+    emit_u8(code, 182)  // 0xB6
+    emit_u8(code, 192)  // 0xC0  movzx rax, al
+}
+
+fn compile_cmp(src: &VecI64, c: &mut Compiler, vars: &VecI64, code: &mut VecI64) -> void {
+    compile_add(src, c, vars, code)
+    while c.pos < c.len {
+        skip_ws(src, c)
+        if c.pos >= c.len {
+            break
+        }
+        let ch = vec_get(src, c.pos)
+        let mut ch2: i64 = 0
+        if c.pos + 1 < c.len {
+            ch2 = vec_get(src, c.pos + 1)
+        }
+        if ch == 61 && ch2 == 61 { // '=='
+            c.pos += 2
+            emit_u8(code, 80)
+            compile_add(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_cmp_tail(code, 148) // 0x94 sete
+        } else if ch == 33 && ch2 == 61 { // '!='
+            c.pos += 2
+            emit_u8(code, 80)
+            compile_add(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_cmp_tail(code, 149) // 0x95 setne
+        } else if ch == 60 && ch2 == 61 { // '<='
+            c.pos += 2
+            emit_u8(code, 80)
+            compile_add(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_cmp_tail(code, 158) // 0x9E setle
+        } else if ch == 62 && ch2 == 61 { // '>='
+            c.pos += 2
+            emit_u8(code, 80)
+            compile_add(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_cmp_tail(code, 157) // 0x9D setge
+        } else if ch == 60 { // '<'
+            c.pos += 1
+            emit_u8(code, 80)
+            compile_add(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_cmp_tail(code, 156) // 0x9C setl
+        } else if ch == 62 { // '>'
+            c.pos += 1
+            emit_u8(code, 80)
+            compile_add(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_cmp_tail(code, 159) // 0x9F setg
+        } else {
+            break
+        }
+    }
+}
+
+fn compile_add(src: &VecI64, c: &mut Compiler, vars: &VecI64, code: &mut VecI64) -> void {
+    compile_mul(src, c, vars, code)
+    while c.pos < c.len {
+        skip_ws(src, c)
+        if c.pos >= c.len {
+            break
+        }
+        let ch = vec_get(src, c.pos)
+        if ch == 43 { // '+'
+            c.pos += 1
+            emit_u8(code, 80) // push rax
+            compile_mul(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_u8(code, 72)   // add rax, rcx
+            emit_u8(code, 1)
+            emit_u8(code, 200)
+        } else if ch == 45 { // '-'
+            c.pos += 1
+            emit_u8(code, 80)
+            compile_mul(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_u8(code, 72)   // sub rax, rcx
+            emit_u8(code, 41)
+            emit_u8(code, 200)
+        } else {
+            break
+        }
+    }
+}
+
+fn compile_mul(src: &VecI64, c: &mut Compiler, vars: &VecI64, code: &mut VecI64) -> void {
+    compile_primary(src, c, vars, code)
+    while c.pos < c.len {
+        skip_ws(src, c)
+        if c.pos >= c.len {
+            break
+        }
+        let ch = vec_get(src, c.pos)
+        if ch == 42 { // '*'
+            c.pos += 1
+            emit_u8(code, 80)
+            compile_primary(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_u8(code, 72)   // imul rax, rcx
+            emit_u8(code, 15)
+            emit_u8(code, 175)
+            emit_u8(code, 193)
+        } else if ch == 47 { // '/'
+            c.pos += 1
+            emit_u8(code, 80)
+            compile_primary(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_u8(code, 72)   // cqo
+            emit_u8(code, 153)
+            emit_u8(code, 72)   // idiv rcx
+            emit_u8(code, 247)
+            emit_u8(code, 249)
+        } else if ch == 37 { // '%'
+            c.pos += 1
+            emit_u8(code, 80)
+            compile_primary(src, c, vars, code)
+            emit_bin_prologue(code)
+            emit_u8(code, 72)   // cqo
+            emit_u8(code, 153)
+            emit_u8(code, 72)   // idiv rcx
+            emit_u8(code, 247)
+            emit_u8(code, 249)
+            emit_u8(code, 72)   // mov rax, rdx
+            emit_u8(code, 137)
+            emit_u8(code, 208)
+        } else {
+            break
+        }
+    }
+}
+
+fn compile_primary(src: &VecI64, c: &mut Compiler, vars: &VecI64, code: &mut VecI64) -> void {
+    skip_ws(src, c)
+    if c.pos >= c.len {
+        return
+    }
+    let ch = vec_get(src, c.pos)
+    if ch == 40 { // '('
+        c.pos += 1
+        compile_expr(src, c, vars, code)
+        skip_ws(src, c)
+        if c.pos < c.len && vec_get(src, c.pos) == 41 {
+            c.pos += 1
+        }
+        return
+    }
+    if ch == 45 { // unary '-'
+        c.pos += 1
+        compile_primary(src, c, vars, code)
+        emit_u8(code, 72)   // neg rax
+        emit_u8(code, 247)
+        emit_u8(code, 216)
+        return
+    }
+    if is_digit(ch) {
+        let mut val: i64 = 0
+        while c.pos < c.len && is_digit(vec_get(src, c.pos)) {
+            val = val * 10 + (vec_get(src, c.pos) - 48)
+            c.pos += 1
+        }
+        // mov rax, imm64
+        emit_u8(code, 72)   // 0x48
+        emit_u8(code, 184)  // 0xB8
+        emit_u64(code, val)
+        return
+    }
+    if is_alpha(ch) {
+        let h = read_ident_hash(src, c)
+        let id = find_var(vars, h)
+        if id >= 0 {
+            emit_load_slot(code, id)
+        } else {
+            // mov rax, 0
+            emit_u8(code, 72)
+            emit_u8(code, 49)
+            emit_u8(code, 192)
+        }
+    }
+}
+
+fn compile_block(src: &VecI64, c: &mut Compiler, vars: &mut VecI64, code: &mut VecI64) -> void {
+    while c.pos < c.len {
+        skip_ws(src, c)
+        if c.pos >= c.len {
+            break
+        }
+        let ch = vec_get(src, c.pos)
+        if ch == 125 { // '}'
+            c.pos += 1
+            break
+        }
+        if ch == 59 { // ';'
+            c.pos += 1
+            continue
+        }
+        let saved_pos = c.pos
+        let kw = read_ident_hash(src, c)
+
+        if kw == hash_let() {
+            let mut vhash = read_ident_hash(src, c)
+            if vhash == hash_mut() {
+                vhash = read_ident_hash(src, c)
+            }
+            skip_ws(src, c)
+            if c.pos < c.len && vec_get(src, c.pos) == 61 { // '='
+                c.pos += 1
+            }
+            compile_expr(src, c, vars, code)
+            let id = define_var(vars, c, vhash)
+            emit_store_slot(code, id)
+        } else if kw == hash_return() {
+            compile_expr(src, c, vars, code)
+            // mov rdi, rax; mov rsp, rbp; pop rbp; mov eax, 60; syscall
+            emit_u8(code, 72)
+            emit_u8(code, 137)
+            emit_u8(code, 199)
+            emit_u8(code, 72)
+            emit_u8(code, 137)
+            emit_u8(code, 236)
+            emit_u8(code, 93)
+            emit_u8(code, 184)
+            emit_i32(code, 60)
+            emit_u8(code, 15)
+            emit_u8(code, 5)
+        } else if kw == hash_if() {
+            compile_expr(src, c, vars, code)
+            // test rax, rax; jz rel32
+            emit_u8(code, 72)
+            emit_u8(code, 133)
+            emit_u8(code, 192)
+            emit_u8(code, 15)
+            emit_u8(code, 132)
+            let jz_patch = vec_len(code)
+            emit_i32(code, 0)
+            let jz_next = vec_len(code)
+
+            skip_ws(src, c)
+            if c.pos < c.len && vec_get(src, c.pos) == 123 { // '{'
+                c.pos += 1
+                compile_block(src, c, vars, code)
+            }
+
+            // Opcional: else { ... }
+            let after_then_pos = c.pos
+            let next_kw = read_ident_hash(src, c)
+            if next_kw == hash_else() {
+                emit_u8(code, 233) // jmp rel32
+                let jmp_patch = vec_len(code)
+                emit_i32(code, 0)
+                let jmp_next = vec_len(code)
+
+                let else_target = vec_len(code)
+                patch_i32(code, jz_patch, else_target - jz_next)
+
+                skip_ws(src, c)
+                if c.pos < c.len && vec_get(src, c.pos) == 123 {
+                    c.pos += 1
+                    compile_block(src, c, vars, code)
+                }
+                let end_target = vec_len(code)
+                patch_i32(code, jmp_patch, end_target - jmp_next)
+            } else {
+                c.pos = after_then_pos
+                let end_target = vec_len(code)
+                patch_i32(code, jz_patch, end_target - jz_next)
+            }
+        } else if kw == hash_while() {
+            let loop_start = vec_len(code)
+            compile_expr(src, c, vars, code)
+            // test rax, rax; jz rel32
+            emit_u8(code, 72)
+            emit_u8(code, 133)
+            emit_u8(code, 192)
+            emit_u8(code, 15)
+            emit_u8(code, 132)
+            let jz_patch = vec_len(code)
+            emit_i32(code, 0)
+            let jz_next = vec_len(code)
+
+            skip_ws(src, c)
+            if c.pos < c.len && vec_get(src, c.pos) == 123 {
+                c.pos += 1
+                compile_block(src, c, vars, code)
+            }
+
+            // jmp back to loop_start
+            emit_u8(code, 233)
+            let back_next = vec_len(code) + 4
+            emit_i32(code, loop_start - back_next)
+
+            let end_target = vec_len(code)
+            patch_i32(code, jz_patch, end_target - jz_next)
+        } else {
+            // Asignación: ident = expr
+            skip_ws(src, c)
+            if c.pos < c.len && vec_get(src, c.pos) == 61 {
+                c.pos += 1
+                compile_expr(src, c, vars, code)
+                let id = find_var(vars, kw)
+                if id >= 0 {
+                    emit_store_slot(code, id)
+                }
+            } else {
+                c.pos = saved_pos
+                c.pos += 1
+            }
+        }
+    }
+}
+
+fn build_elf64(out: &mut VecI64, code: &VecI64) -> void {
+    let hdr_size: i64 = 120
+    let total_size = hdr_size + vec_len(code)
+    let base_vaddr: i64 = 4194304        // 0x400000
+    let entry_vaddr = base_vaddr + hdr_size
+
+    // ELF64 Header (64 bytes)
+    emit_u8(out, 127)  // 0x7F
+    emit_u8(out, 69)   // 'E'
+    emit_u8(out, 76)   // 'L'
+    emit_u8(out, 70)   // 'F'
+    emit_u8(out, 2)    // ELFCLASS64
+    emit_u8(out, 1)    // ELFDATA2LSB
+    emit_u8(out, 1)    // EV_CURRENT
+    emit_u8(out, 0)    // ELFOSABI_NONE
+    for i in 0..8 {
+        emit_u8(out, 0)
+    }
+    emit_u16(out, 2)            // ET_EXEC
+    emit_u16(out, 62)           // EM_X86_64
+    emit_i32(out, 1)            // e_version
+    emit_u64(out, entry_vaddr)  // e_entry
+    emit_u64(out, 64)           // e_phoff
+    emit_u64(out, 0)            // e_shoff
+    emit_i32(out, 0)            // e_flags
+    emit_u16(out, 64)           // e_ehsize
+    emit_u16(out, 56)           // e_phentsize
+    emit_u16(out, 1)            // e_phnum
+    emit_u16(out, 0)            // e_shentsize
+    emit_u16(out, 0)            // e_shnum
+    emit_u16(out, 0)            // e_shstrndx
+
+    // PT_LOAD (56 bytes)
+    emit_i32(out, 1)
+    emit_i32(out, 5)
+    emit_u64(out, 0)
+    emit_u64(out, base_vaddr)
+    emit_u64(out, base_vaddr)
+    emit_u64(out, total_size)
+    emit_u64(out, total_size)
+    emit_u64(out, 4096)
+
+    // Append compiled x86-64 machine code
+    let n = vec_len(code)
+    for i in 0..n {
+        emit_u8(out, vec_get(code, i))
+    }
+}
+
+fn main() -> i64 {
+    if argc() < 3 {
+        println("uso: punkc_self <entrada.pnk> <salida_elf64>")
+        return 1
+    }
+
+    let mut in_path = vec_new()
+    argv_read(1, &mut in_path)
+    let mut out_path = vec_new()
+    argv_read(2, &mut out_path)
+
+    let mut src = vec_new()
+    let n = fs_read_vpath(&in_path, &mut src)
+    if n < 0 {
+        println("error: no se pudo leer el archivo de entrada")
+        return 1
+    }
+
+    let mut c = Compiler { pos: 0, len: n, var_count: 0, failed: 0 }
+    if !seek_main_body(&src, &mut c) {
+        println("error: no se encontro el cuerpo de main()")
+        return 1
+    }
+
+    let mut vars = vec_new()
+    let mut code = vec_new()
+
+    // Prologue: push rbp; mov rbp, rsp; sub rsp, 1024
+    emit_u8(&mut code, 85)
+    emit_u8(&mut code, 72)
+    emit_u8(&mut code, 137)
+    emit_u8(&mut code, 229)
+    emit_u8(&mut code, 72)
+    emit_u8(&mut code, 129)
+    emit_u8(&mut code, 236)
+    emit_i32(&mut code, 1024)
+
+    compile_block(&src, &mut c, &mut vars, &mut code)
+
+    // Default exit(0) if main falls off the end
+    emit_u8(&mut code, 72)
+    emit_u8(&mut code, 49)
+    emit_u8(&mut code, 255) // xor rdi, rdi
+    emit_u8(&mut code, 184)
+    emit_i32(&mut code, 60)
+    emit_u8(&mut code, 15)
+    emit_u8(&mut code, 5)
+
+    let mut elf = vec_new()
+    build_elf64(&mut elf, &code)
+
+    let w = fs_write_vpath(&out_path, &elf)
+    if w < 0 {
+        println("error: no se pudo escribir el binario de salida")
+        return 1
+    }
+
+    println("punkc_self v0.2 (100% punk): compilado ELF64 nativo de {} bytes ({} vars)", w, c.var_count)
+    return 0
+}

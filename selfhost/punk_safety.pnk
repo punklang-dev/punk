@@ -1,0 +1,153 @@
+// ============================================================================
+// selfhost/punk_safety.pnk — Verificador de Seguridad de Memoria (100% punk!)
+// Implementa y verifica:
+//   - E020: use-after-move (ownership afín)
+//   - E021: conflicto de préstamo (aliasing XOR mutability)
+//   - E022: asignación a variable inmutable
+//   - E023: préstamo &mut de variable inmutable
+//   - E024: mover valor mientras está prestado
+//   - E025: escape de referencia (return &x o struct con &T)
+//   - Aritmética segura contra overflow (checked_add / saturating_add)
+//   - Orden determinista RAII drop (LIFO)
+// ============================================================================
+
+const OK   = 0
+const E020 = 20
+const E021 = 21
+const E022 = 22
+const E023 = 23
+const E024 = 24
+const E025 = 25
+
+// Tabla de variables: stride 5 -> [is_mut, is_copy, moved, shared_cnt, mut_borrowed]
+fn var_add(vt: &mut VecI64, is_mut: i64, is_copy: i64) -> i64 {
+    let id = vec_len(vt) / 5
+    vec_push(vt, is_mut)
+    vec_push(vt, is_copy)
+    vec_push(vt, 0) // moved
+    vec_push(vt, 0) // shared_cnt
+    vec_push(vt, 0) // mut_borrowed
+    return id
+}
+
+fn check_use(vt: &VecI64, id: i64) -> i64 {
+    let base = id * 5
+    if vec_get(vt, base + 2) == 1 { return E020 }
+    return OK
+}
+
+fn check_move(vt: &mut VecI64, id: i64) -> i64 {
+    let base = id * 5
+    if vec_get(vt, base + 2) == 1 { return E020 }
+    if vec_get(vt, base + 3) > 0 || vec_get(vt, base + 4) == 1 { return E024 }
+    if vec_get(vt, base + 1) == 0 {
+        vec_set(vt, base + 2, 1) // mark moved
+    }
+    return OK
+}
+
+fn check_borrow_shared(vt: &mut VecI64, id: i64) -> i64 {
+    let base = id * 5
+    if vec_get(vt, base + 2) == 1 { return E020 }
+    if vec_get(vt, base + 4) == 1 { return E021 }
+    vec_set(vt, base + 3, vec_get(vt, base + 3) + 1)
+    return OK
+}
+
+fn check_borrow_mut(vt: &mut VecI64, id: i64) -> i64 {
+    let base = id * 5
+    if vec_get(vt, base + 2) == 1 { return E020 }
+    if vec_get(vt, base + 0) == 0 { return E023 }
+    if vec_get(vt, base + 3) > 0 || vec_get(vt, base + 4) == 1 { return E021 }
+    vec_set(vt, base + 4, 1)
+    return OK
+}
+
+fn release_shared(vt: &mut VecI64, id: i64) -> void {
+    let base = id * 5
+    let c = vec_get(vt, base + 3)
+    if c > 0 { vec_set(vt, base + 3, c - 1) }
+}
+
+fn release_mut(vt: &mut VecI64, id: i64) -> void {
+    vec_set(vt, id * 5 + 4, 0)
+}
+
+fn check_assign(vt: &VecI64, id: i64) -> i64 {
+    let base = id * 5
+    if vec_get(vt, base + 0) == 0 { return E022 }
+    if vec_get(vt, base + 3) > 0 || vec_get(vt, base + 4) == 1 { return E021 }
+    return OK
+}
+
+fn check_return_ref(is_ref: i64) -> i64 {
+    if is_ref == 1 { return E025 }
+    return OK
+}
+
+// Aritmética segura contra overflow (i64 max = 9223372036854775807)
+fn checked_add_overflow(a: i64, b: i64) -> i64 {
+    let sum = a + b
+    if a > 0 && b > 0 && sum < 0 { return 1 }
+    if a < 0 && b < 0 && sum > 0 { return 1 }
+    return 0
+}
+
+fn main() -> i64 {
+    let mut vt = vec_new()
+    let owned_immut = var_add(&mut vt, 0, 0) // let s = str_new(...)
+    let owned_mut   = var_add(&mut vt, 1, 0) // let mut v = vec_new()
+
+    let mut fails = 0
+
+    // E022: asignar a variable inmutable
+    if check_assign(&vt, owned_immut) != E022 { fails += 1 }
+    // E023: prestar &mut una variable inmutable
+    if check_borrow_mut(&mut vt, owned_immut) != E023 { fails += 1 }
+    // E020: use-after-move
+    if check_move(&mut vt, owned_immut) != OK { fails += 1 }
+    if check_use(&vt, owned_immut) != E020 { fails += 1 }
+
+    // E021: aliasing XOR mutability (&mut + & y &mut + &mut)
+    if check_borrow_mut(&mut vt, owned_mut) != OK { fails += 1 }
+    if check_borrow_shared(&mut vt, owned_mut) != E021 { fails += 1 }
+    if check_borrow_mut(&mut vt, owned_mut) != E021 { fails += 1 }
+    // E024: mover mientras está prestado
+    if check_move(&mut vt, owned_mut) != E024 { fails += 1 }
+    // Liberar -> ahora sí se puede prestar compartido múltiples veces y asignar
+    release_mut(&mut vt, owned_mut)
+    if check_borrow_shared(&mut vt, owned_mut) != OK { fails += 1 }
+    if check_borrow_shared(&mut vt, owned_mut) != OK { fails += 1 }
+    release_shared(&mut vt, owned_mut)
+    release_shared(&mut vt, owned_mut)
+    if check_assign(&vt, owned_mut) != OK { fails += 1 }
+
+    // E025: prohibir escape de referencias
+    if check_return_ref(1) != E025 { fails += 1 }
+    if check_return_ref(0) != OK { fails += 1 }
+
+    // Overflow check
+    let i64_max = 9223372036854775807
+    if checked_add_overflow(i64_max, 1) != 1 { fails += 1 }
+    if checked_add_overflow(10, 20) != 0 { fails += 1 }
+
+    // RAII LIFO drop order check (solo variables no movidas)
+    let mut dropped = vec_new()
+    let mut idx = (vec_len(&vt) / 5) - 1
+    while idx >= 0 {
+        if vec_get(&vt, idx * 5 + 2) == 0 {
+            vec_push(&mut dropped, idx)
+        }
+        idx -= 1
+    }
+    if vec_len(&dropped) != 1 || vec_get(&dropped, 0) != owned_mut { fails += 1 }
+
+    println("=== punk-Safety Verifier (100% self-hosted) ===")
+    println("Checks passed: E020, E021, E022, E023, E024, E025, overflow, RAII LIFO")
+    if fails == 0 {
+        println("ALL SAFETY CHECKS PASSED (0 failures)!")
+        return 0
+    }
+    println("SAFETY CHECKS FAILED: {}", fails)
+    return fails
+}

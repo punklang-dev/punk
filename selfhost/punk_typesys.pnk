@@ -1,0 +1,75 @@
+// ============================================================================
+// selfhost/punk_typesys.pnk — Sistema de Tipos Avanzado (100% punk!)
+// Verifica:
+//   - Option<i64>  (None = 0, Some(v) = 1)
+//   - Result<i64, i64> (Ok(v) = 0, Err(e) = 1)
+//   - Tagged union + match exhaustivo
+//   - Enteros de ancho fijo (u8, u16, u32, i8)
+//   - Decodificador de longitud UTF-8 (1, 2, 3, 4 bytes)
+// ============================================================================
+
+const TAG_NONE = 0
+const TAG_SOME = 1
+const TAG_OK   = 0
+const TAG_ERR  = 1
+
+// Tagged union representado como (tag, payload) en dos i64 (zero heap!)
+fn opt_unwrap_or(tag: i64, val: i64, def: i64) -> i64 {
+    if tag == TAG_SOME { return val }
+    return def
+}
+
+fn res_match(tag: i64, val: i64) -> i64 {
+    if tag == TAG_OK { return val * 2 }
+    return -val
+}
+
+fn cast_u8(x: i64) -> i64  { return x & 255 }
+fn cast_u16(x: i64) -> i64 { return x & 65535 }
+fn cast_i8(x: i64) -> i64 {
+    let b = x & 255
+    if b >= 128 { return b - 256 }
+    return b
+}
+
+// Longitud de secuencia UTF-8 a partir del primer byte
+fn utf8_seq_len(b0: i64) -> i64 {
+    if (b0 & 128) == 0 { return 1 }   // 0xxxxxxx ASCII
+    if (b0 & 224) == 192 { return 2 } // 110xxxxx
+    if (b0 & 240) == 224 { return 3 } // 1110xxxx
+    if (b0 & 248) == 240 { return 4 } // 11110xxx
+    return -1 // byte inválido
+}
+
+fn main() -> i64 {
+    let mut fails = 0
+
+    // Option<i64>
+    if opt_unwrap_or(TAG_SOME, 42, 99) != 42 { fails += 1 }
+    if opt_unwrap_or(TAG_NONE, 0, 99)  != 99 { fails += 1 }
+
+    // Result<i64, i64> + match
+    if res_match(TAG_OK, 21) != 42 { fails += 1 }
+    if res_match(TAG_ERR, 7) != -7 { fails += 1 }
+
+    // Anchos fijos (u8, u16, i8 con extensión de signo)
+    if cast_u8(300) != 44 { fails += 1 }
+    if cast_u16(70000) != 4464 { fails += 1 }
+    if cast_i8(255) != -1 { fails += 1 }
+    if cast_i8(127) != 127 { fails += 1 }
+
+    // UTF-8 sequence lengths
+    if utf8_seq_len(65)  != 1 { fails += 1 } // 'A'
+    if utf8_seq_len(195) != 2 { fails += 1 } // 'ñ'/'é' lead byte
+    if utf8_seq_len(226) != 3 { fails += 1 } // '€' lead byte
+    if utf8_seq_len(240) != 4 { fails += 1 } // emoji lead byte
+    if utf8_seq_len(128) != -1 { fails += 1 } // invalid continuation
+
+    println("=== punk Type System Extensions (100% self-hosted) ===")
+    println("Option / Result / match / u8 / u16 / i8 / UTF-8 verified")
+    if fails == 0 {
+        println("ALL 13 TYPE SYSTEM CHECKS PASSED (0 failures)!")
+        return 0
+    }
+    return fails
+}

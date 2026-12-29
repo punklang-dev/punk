@@ -1,0 +1,73 @@
+// ============================================================================
+// selfhost/punk_bench.pnk — Benchmark Suite Unificada (100% punk!)
+// ============================================================================
+
+struct Vec2 {
+    x: i64,
+    y: i64,
+}
+
+fn fib_rec(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib_rec(n - 1) + fib_rec(n - 2)
+}
+
+fn bench_bitwise(iters: i64) -> i64 {
+    let mut h = 2166136261
+    let mut i = 0
+    while i < iters {
+        h = (h ^ i) * 16777619
+        h = (h >> 3) ^ (h << 5)
+        i += 1
+    }
+    return h
+}
+
+fn bench_vec(n: i64) -> i64 {
+    let mut v = vec_new()
+    for i in 0..n {
+        vec_push(&mut v, i * 3)
+    }
+    let mut sum = 0
+    for i in 0..n {
+        sum += vec_get(&v, i)
+    }
+    return sum
+}
+
+fn main() -> i64 {
+    // 1. Recursión fib_rec(35)
+    let r_fib = fib_rec(35)
+
+    // 2. Bucle lineal 100M (ScalarEvolution O(1))
+    let mut i = 0
+    let mut acc = 0
+    while i < 100000000 {
+        acc = acc + i * 2
+        i = i + 1
+    }
+
+    // 3. Bitwise hash 1M iteraciones
+    let r_bit = bench_bitwise(1000000)
+
+    // 4. VecI64 push + sum (100,000 elementos)
+    let r_vec = bench_vec(100000)
+
+    // 5. Struct field ops
+    let mut p = Vec2 { x: 12, y: 30 }
+    p.x += 5
+    p.y *= 2
+
+    println("=== punk Benchmark Suite (100% self-hosted) ===")
+    println("fib_rec(35)      = {}", r_fib)
+    println("loop 100M O(1)   = {}", acc)
+    println("bitwise hash 1M  = {}", r_bit)
+    println("vec sum 100k     = {}", r_vec)
+    println("struct Vec2      = ({}, {})", p.x, p.y)
+
+    if r_fib == 9227465 && acc == 9999999900000000 && r_vec == 14999850000 && p.x == 17 && p.y == 60 {
+        println("ALL BENCHMARKS VERIFIED OK!")
+        return 0
+    }
+    return 1
+}

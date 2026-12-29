@@ -1,0 +1,66 @@
+// punk-lsp (stdio): Servidor LSP real JSON-RPC 2.0 por stdin/stdout en 100% punk puro (0 libc)
+// Protocolo: lee "Content-Length: N\r\n\r\n<payload>" por fd=0 y responde JSON-RPC por fd=1.
+
+fn read_lsp_frame(body: &mut VecI64) -> i64 {
+    vec_clear(body)
+    let mut clen = 0
+    let mut in_num = 0
+    let mut prev1 = 0
+    let mut prev2 = 0
+    let mut prev3 = 0
+    // Read headers until "\r\n\r\n" (13, 10, 13, 10)
+    while true {
+        let b = sys_read_byte(0)
+        if b < 0 { return -1 }
+        if b >= 48 && b <= 57 {
+            clen = clen * 10 + (b - 48)
+            in_num = 1
+        } else if in_num == 1 && b == 13 {
+            in_num = 2
+        }
+        if prev3 == 13 && prev2 == 10 && prev1 == 13 && b == 10 {
+            break
+        }
+        prev3 = prev2
+        prev2 = prev1
+        prev1 = b
+    }
+    for i in 0..clen {
+        let b = sys_read_byte(0)
+        if b < 0 { return -1 }
+        vec_push(body, b)
+    }
+    return clen
+}
+
+fn contains_char_seq(v: &VecI64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let n = vec_len(v)
+    let mut i = 0
+    while i + 3 < n {
+        if vec_get(v, i) == a && vec_get(v, i + 1) == b && vec_get(v, i + 2) == c && vec_get(v, i + 3) == d {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    let mut body = vec_new()
+    while true {
+        let n = read_lsp_frame(&mut body)
+        if n < 0 { break }
+        // Detect "init" (105,110,105,116) -> initialize
+        if contains_char_seq(&body, 105, 110, 105, 116) == 1 {
+            // Exact byte length of JSON payload = 127 bytes
+            print("Content-Length: 127\r\n\r\n")
+            print("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"punk-lsp\"}}}")
+        } else if contains_char_seq(&body, 115, 104, 117, 116) == 1 {
+            // "shut" -> shutdown
+            print("Content-Length: 38\r\n\r\n")
+            print("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+            break
+        }
+    }
+    return 0
+}

@@ -1,0 +1,95 @@
+// ============================================================================
+// selfhost/punk_targets.pnk — Backends Multi-Arquitectura (100% punk!)
+// Emite directamente desde punk (CERO C, CERO Rust, CERO LLVM, CERO as/ld):
+//   1. RISC-V RV32IM (.bin)  -> ESP32-C3 / C6 / H2 (palabras de 32 bits LE)
+//   2. ARM64 / AArch64 (.bin)-> Apple Silicon / Android / Raspberry Pi (32-bit LE)
+//   3. WebAssembly (.wasm)   -> Navegadores / Wasmtime / Sandboxes
+// ============================================================================
+
+fn emit_u32_le(buf: &mut VecI64, v: i64) -> void {
+    let mut x = v
+    for i in 0..4 {
+        vec_push(buf, x & 255)
+        x = x >> 8
+    }
+}
+
+// 1. RISC-V RV32IM encoder: `addi a0, zero, 42; ret (jalr zero, ra, 0)`
+fn emit_rv32_bin(path: &VecI64) -> i64 {
+    let mut buf = vec_new()
+    // addi a0, zero, 42 -> imm[11:0]=42, rs1=0, f3=0, rd=10, op=0x13
+    let addi = (42 << 20) | (10 << 7) | 19
+    // ret = jalr zero, ra, 0 -> rs1=1, f3=0, rd=0, op=0x67
+    let ret  = (1 << 15) | 103
+    emit_u32_le(&mut buf, addi)
+    emit_u32_le(&mut buf, ret)
+    return fs_write_vpath(path, &buf)
+}
+
+// 2. ARM64 / AArch64 encoder: `mov x0, #42; ret`
+fn emit_arm64_bin(path: &VecI64) -> i64 {
+    let mut buf = vec_new()
+    // movz x0, #42 -> 0xD2800000 | (42 << 5) | 0
+    // In 32-bit unsigned split: 0xD2800540
+    let movz = (42 << 5) | 3531603968 // 0xD2800000
+    // ret -> 0xD65F03C0 (3596551104)
+    let ret  = 3596551104
+    emit_u32_le(&mut buf, movz)
+    emit_u32_le(&mut buf, ret)
+    return fs_write_vpath(path, &buf)
+}
+
+// 3. WebAssembly binary module (.wasm): magic + version + type + func + export + code (returns 42)
+fn emit_wasm_bin(path: &VecI64) -> i64 {
+    let mut buf = vec_new()
+    // Header: \0asm + version 1
+    vec_push(&mut buf, 0) vec_push(&mut buf, 97) vec_push(&mut buf, 115) vec_push(&mut buf, 109)
+    vec_push(&mut buf, 1) vec_push(&mut buf, 0)  vec_push(&mut buf, 0)   vec_push(&mut buf, 0)
+    // Type section (id=1, size=5): 1 type: () -> i32
+    vec_push(&mut buf, 1) vec_push(&mut buf, 5) vec_push(&mut buf, 1)
+    vec_push(&mut buf, 96) vec_push(&mut buf, 0) vec_push(&mut buf, 1) vec_push(&mut buf, 127)
+    // Function section (id=3, size=2): 1 func of type 0
+    vec_push(&mut buf, 3) vec_push(&mut buf, 2) vec_push(&mut buf, 1) vec_push(&mut buf, 0)
+    // Export section (id=7, size=8): export "main" -> func 0
+    vec_push(&mut buf, 7) vec_push(&mut buf, 8) vec_push(&mut buf, 1)
+    vec_push(&mut buf, 4) vec_push(&mut buf, 109) vec_push(&mut buf, 97) vec_push(&mut buf, 105) vec_push(&mut buf, 110)
+    vec_push(&mut buf, 0) vec_push(&mut buf, 0)
+    // Code section (id=10, size=6): 1 body (size=4): 0 locals, i32.const 42, end
+    vec_push(&mut buf, 10) vec_push(&mut buf, 6) vec_push(&mut buf, 1)
+    vec_push(&mut buf, 4)  vec_push(&mut buf, 0) vec_push(&mut buf, 65) vec_push(&mut buf, 42) vec_push(&mut buf, 11)
+    return fs_write_vpath(path, &buf)
+}
+
+fn push_tmp(name: &mut VecI64, c1: i64, c2: i64, c3: i64, c4: i64) -> void {
+    vec_push(name, 47)  // '/'
+    vec_push(name, 116) // 't'
+    vec_push(name, 109) // 'm'
+    vec_push(name, 112) // 'p'
+    vec_push(name, 47)  // '/'
+    vec_push(name, c1) vec_push(name, c2) vec_push(name, c3) vec_push(name, c4)
+}
+
+fn main() -> i64 {
+    let mut p_rv = vec_new()
+    push_tmp(&mut p_rv, 114, 118, 51, 50) // /tmp/rv32
+    let n_rv = emit_rv32_bin(&p_rv)
+
+    let mut p_a64 = vec_new()
+    push_tmp(&mut p_a64, 97, 54, 52, 98)  // /tmp/a64b
+    let n_a64 = emit_arm64_bin(&p_a64)
+
+    let mut p_wasm = vec_new()
+    push_tmp(&mut p_wasm, 119, 97, 115, 109) // /tmp/wasm
+    let n_wasm = emit_wasm_bin(&p_wasm)
+
+    println("=== punk Multi-Target Backends (100% self-hosted) ===")
+    println("RISC-V RV32IM (/tmp/rv32) : {} bytes (ESP32-C3/C6/H2)", n_rv)
+    println("ARM64 AArch64 (/tmp/a64b) : {} bytes (Apple Silicon / RPi)", n_a64)
+    println("WebAssembly   (/tmp/wasm) : {} bytes (Browser / Wasmtime)", n_wasm)
+
+    if n_rv == 8 && n_a64 == 8 && n_wasm == 37 {
+        println("ALL 3 BARE-METAL / PORTABLE TARGETS EMITTED OK!")
+        return 0
+    }
+    return 1
+}

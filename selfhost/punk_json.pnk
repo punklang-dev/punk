@@ -1,0 +1,47 @@
+// ============================================================================
+// selfhost/punk_json.pnk — Parser JSON zero-allocation (100% punk!)
+// Extrae enteros de objetos JSON sin libc ni heap por campo.
+// ============================================================================
+
+fn json_get_int(buf: &VecI64, key_ch: i64) -> i64 {
+    let n = vec_len(buf)
+    let mut i = 0
+    while i + 3 < n {
+        // Busca "K":<num>
+        if vec_get(buf, i) == 34 && vec_get(buf, i + 1) == key_ch && vec_get(buf, i + 2) == 34 {
+            let mut j = i + 3
+            while j < n && (vec_get(buf, j) == 32 || vec_get(buf, j) == 58) { j += 1 }
+            let mut neg = 0
+            if j < n && vec_get(buf, j) == 45 { neg = 1 j += 1 }
+            let mut val = 0
+            while j < n && vec_get(buf, j) >= 48 && vec_get(buf, j) <= 57 {
+                val = val * 10 + (vec_get(buf, j) - 48)
+                j += 1
+            }
+            if neg == 1 { return -val }
+            return val
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    // {"x":123,"y":-45}
+    let mut j = vec_new()
+    vec_push(&mut j, 123) // '{'
+    vec_push(&mut j, 34)  vec_push(&mut j, 120) vec_push(&mut j, 34) vec_push(&mut j, 58) // "x":
+    vec_push(&mut j, 49)  vec_push(&mut j, 50)  vec_push(&mut j, 51) vec_push(&mut j, 44) // 123,
+    vec_push(&mut j, 34)  vec_push(&mut j, 121) vec_push(&mut j, 34) vec_push(&mut j, 58) // "y":
+    vec_push(&mut j, 45)  vec_push(&mut j, 52)  vec_push(&mut j, 53) vec_push(&mut j, 125) // -45}
+
+    let x = json_get_int(&j, 120) // 'x'
+    let y = json_get_int(&j, 121) // 'y'
+    println("=== punk Zero-Alloc JSON Parser (100% self-hosted) ===")
+    println("Parsed: x={}, y={}", x, y)
+    if x == 123 && y == -45 {
+        println("JSON PARSER VERIFIED OK!")
+        return 0
+    }
+    return 1
+}

@@ -1,0 +1,125 @@
+// ============================================================================
+// selfhost/punk_fpu.pnk — Hardware IEEE-754 f64 SSE2 (100% punk!)
+// Emite directamente un ELF64 con addsd/mulsd/cvttsd2si:
+//   (3.5 + 1.5) * 4.0 = 20.0 -> exit code = 20!
+// ============================================================================
+
+fn u16_le(buf: &mut VecI64, v: i64) -> void {
+    vec_push(buf, v & 255)
+    vec_push(buf, (v >> 8) & 255)
+}
+fn u32_le(buf: &mut VecI64, v: i64) -> void {
+    let mut x = v
+    for i in 0..4 { vec_push(buf, x & 255) x = x >> 8 }
+}
+fn u64_le(buf: &mut VecI64, v: i64) -> void {
+    let mut x = v
+    for i in 0..8 { vec_push(buf, x & 255) x = x >> 8 }
+}
+
+fn emit_fpu_code(code: &mut VecI64) -> void {
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 184)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 12)
+    vec_push(&mut code, 64)
+    vec_push(&mut code, 102)
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 15)
+    vec_push(&mut code, 110)
+    vec_push(&mut code, 192)
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 184)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 248)
+    vec_push(&mut code, 63)
+    vec_push(&mut code, 102)
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 15)
+    vec_push(&mut code, 110)
+    vec_push(&mut code, 200)
+    vec_push(&mut code, 242)
+    vec_push(&mut code, 15)
+    vec_push(&mut code, 88)
+    vec_push(&mut code, 193)
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 184)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 16)
+    vec_push(&mut code, 64)
+    vec_push(&mut code, 102)
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 15)
+    vec_push(&mut code, 110)
+    vec_push(&mut code, 200)
+    vec_push(&mut code, 242)
+    vec_push(&mut code, 15)
+    vec_push(&mut code, 89)
+    vec_push(&mut code, 193)
+    vec_push(&mut code, 242)
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 15)
+    vec_push(&mut code, 44)
+    vec_push(&mut code, 248)
+    vec_push(&mut code, 72)
+    vec_push(&mut code, 199)
+    vec_push(&mut code, 192)
+    vec_push(&mut code, 60)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 0)
+    vec_push(&mut code, 15)
+    vec_push(&mut code, 5)
+
+}
+
+fn main() -> i64 {
+    let mut code = vec_new()
+    emit_fpu_code(&mut code)
+
+    let hdr = 120
+    let total = hdr + vec_len(&code)
+    let vaddr = 4194304
+    let mut elf = vec_new()
+    vec_push(&mut elf, 127) vec_push(&mut elf, 69) vec_push(&mut elf, 76) vec_push(&mut elf, 70)
+    vec_push(&mut elf, 2) vec_push(&mut elf, 1) vec_push(&mut elf, 1) vec_push(&mut elf, 0)
+    for z in 0..8 { vec_push(&mut elf, 0) }
+    u16_le(&mut elf, 2) u16_le(&mut elf, 62) u32_le(&mut elf, 1)
+    u64_le(&mut elf, vaddr + hdr) u64_le(&mut elf, 64) u64_le(&mut elf, 0)
+    u32_le(&mut elf, 0) u16_le(&mut elf, 64) u16_le(&mut elf, 56) u16_le(&mut elf, 1)
+    u16_le(&mut elf, 0) u16_le(&mut elf, 0) u16_le(&mut elf, 0)
+    u32_le(&mut elf, 1) u32_le(&mut elf, 5)
+    u64_le(&mut elf, 0) u64_le(&mut elf, vaddr) u64_le(&mut elf, vaddr)
+    u64_le(&mut elf, total) u64_le(&mut elf, total) u64_le(&mut elf, 4096)
+    let clen = vec_len(&code)
+    for k in 0..clen { vec_push(&mut elf, vec_get(&code, k)) }
+
+    let mut path = vec_new()
+    vec_push(&mut path, 47)  vec_push(&mut path, 116) vec_push(&mut path, 109) vec_push(&mut path, 112)
+    vec_push(&mut path, 47)  vec_push(&mut path, 102) vec_push(&mut path, 112) vec_push(&mut path, 117)
+    let wb = fs_write_vpath(&path, &elf)
+    let rc = run_path(&path)
+
+    println("=== punk Hardware IEEE-754 f64 SSE2 (100% self-hosted) ===")
+    println("ELF64 emitted: {} bytes | (3.5 + 1.5) * 4.0 -> exit {}", wb, rc)
+    if rc == 20 {
+        println("IEEE-754 F64 SSE2 HARDWARE VERIFIED OK!")
+        return 0
+    }
+    return 1
+}

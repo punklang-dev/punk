@@ -1,0 +1,18 @@
+# Binarios temporales y de prueba
+/fib
+/salida
+/punk_app
+/punk.lock
+*.bin
+*.wasm
+*.elf
+*.o
+*.out
+os/NvVars
+
+# Temporales del sistema y editores
+.DS_Store
+*~
+*.swp
+.vscode/
+.idea/
