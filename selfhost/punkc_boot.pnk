@@ -3726,24 +3726,211 @@ fn c_block(src: &VecI64, st: &mut VecI64, vars: &mut VecI64, patches: &mut VecI6
                                                     emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4)) // jae trap
                                                     emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 246)                // test rsi, rsi
                                                     emit_u8(code, 15) emit_u8(code, 140) emit_i32(code, 209 - (vec_len(code) + 4)) // jl trap
-                                                    if b_step_is_imm == 1 {
-                                                        emit_u8(code, 185) emit_i32(code, b_step_val) // mov ecx, step
+                                                    if b_step_is_imm == 1 && b_step_val == 1 {
+                                                        // Hardware ERMS `rep stosq` (fills at peak L1/L2 memory bandwidth!)
+                                                        // rdi = r8 + rsi*8; rcx = (r10 - rsi) + 1; rax = b_val; rep stosq; rsi = r10 + 1
+                                                        emit_u8(code, 73) emit_u8(code, 141) emit_u8(code, 60) emit_u8(code, 240) // lea rdi, [r8+rsi*8]
+                                                        emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 209)                   // mov rcx, r10
+                                                        emit_u8(code, 72) emit_u8(code, 41) emit_u8(code, 241)                    // sub rcx, rsi
+                                                        emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 193)                   // inc rcx
+                                                        emit_u8(code, 184) emit_i32(code, b_val)                                  // mov eax, b_val
+                                                        emit_u8(code, 243) emit_u8(code, 72) emit_u8(code, 171)                   // rep stosq
+                                                        emit_u8(code, 73) emit_u8(code, 141) emit_u8(code, 66) emit_u8(code, 1)   // lea rax, [r10+1]
+                                                        emit_var_store(code, vars, iv_idx)
                                                     } else {
-                                                        emit_var_load(code, vars, b_step_idx)
-                                                        emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 193) // mov rcx, rax
+                                                        if b_step_is_imm == 1 {
+                                                            emit_u8(code, 185) emit_i32(code, b_step_val) // mov ecx, step
+                                                        } else {
+                                                            emit_var_load(code, vars, b_step_idx)
+                                                            emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 193) // mov rcx, rax
+                                                        }
+                                                        emit_u8(code, 186) emit_i32(code, b_val) // mov edx, val
+                                                        // Ultra-tight 4-instruction hoisted inner loop!
+                                                        let bl_lp = vec_len(code)
+                                                        emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 20) emit_u8(code, 240) // mov [r8+rsi*8], rdx
+                                                        emit_u8(code, 72) emit_u8(code, 1) emit_u8(code, 206)                     // add rsi, rcx
+                                                        emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 214)                    // cmp rsi, r10
+                                                        emit_u8(code, 15) emit_u8(code, 142) emit_i32(code, bl_lp - (vec_len(code) + 4)) // jle bl_lp
+                                                        emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 240)                   // mov rax, rsi
+                                                        emit_var_store(code, vars, iv_idx)
                                                     }
-                                                    emit_u8(code, 186) emit_i32(code, b_val) // mov edx, val
-                                                    // Ultra-tight 4-instruction hoisted inner loop!
-                                                    let bl_lp = vec_len(code)
-                                                    emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 20) emit_u8(code, 240) // mov [r8+rsi*8], rdx
-                                                    emit_u8(code, 72) emit_u8(code, 1) emit_u8(code, 206)                     // add rsi, rcx
-                                                    emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 214)                    // cmp rsi, r10
-                                                    emit_u8(code, 15) emit_u8(code, 142) emit_i32(code, bl_lp - (vec_len(code) + 4)) // jle bl_lp
-                                                    emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 240)                   // mov rax, rsi
-                                                    emit_var_store(code, vars, iv_idx)
                                                     patch_i32(code, bl_sk, vec_len(code) - (bl_sk + 4))
                                                     did_se = 1
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if did_se == 0 {
+                // Pass C: Branchless Hoisted Array Count Loop (LICM + Hoisted Bounds Check)
+                // Matches: while idx <= lim { if arr[idx] == imm { acc += 1 } idx += 1 }
+                vec_set(st, 0, w_save)
+                let c_iv_h = read_hash(src, st)
+                skip_ws(src, st)
+                if vec_get(st, 0) + 1 < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 60 && vec_get(src, vec_get(st, 0) + 1) == 61 {
+                    vec_set(st, 0, vec_get(st, 0) + 2)
+                    let c_lim_h = read_hash(src, st)
+                    skip_ws(src, st)
+                    if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 123 {
+                        vec_set(st, 0, vec_get(st, 0) + 1)
+                        if read_hash(src, st) == hash_if() {
+                            let c_arr_h = read_hash(src, st)
+                            skip_ws(src, st)
+                            if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 91 {
+                                vec_set(st, 0, vec_get(st, 0) + 1)
+                                let c_iv2 = read_hash(src, st)
+                                skip_ws(src, st)
+                                if c_iv2 == c_iv_h && vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 93 {
+                                    vec_set(st, 0, vec_get(st, 0) + 1)
+                                    skip_ws(src, st)
+                                    if vec_get(st, 0) + 1 < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 61 && vec_get(src, vec_get(st, 0) + 1) == 61 {
+                                        vec_set(st, 0, vec_get(st, 0) + 2)
+                                        if try_read_imm(src, st) == 1 {
+                                            let c_val = vec_get(st, 4)
+                                            skip_ws(src, st)
+                                            if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 123 {
+                                                vec_set(st, 0, vec_get(st, 0) + 1)
+                                                let c_acc_h = read_hash(src, st)
+                                                skip_ws(src, st)
+                                                if vec_get(st, 0) + 1 < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 43 && vec_get(src, vec_get(st, 0) + 1) == 61 {
+                                                    vec_set(st, 0, vec_get(st, 0) + 2)
+                                                    if try_read_imm(src, st) == 1 && vec_get(st, 4) == 1 {
+                                                        skip_ws(src, st)
+                                                        if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 125 {
+                                                            vec_set(st, 0, vec_get(st, 0) + 1)
+                                                            skip_ws(src, st)
+                                                            if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 59 { vec_set(st, 0, vec_get(st, 0) + 1) }
+                                                            let c_iv3 = read_hash(src, st)
+                                                            skip_ws(src, st)
+                                                            if c_iv3 == c_iv_h && vec_get(st, 0) + 1 < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 43 && vec_get(src, vec_get(st, 0) + 1) == 61 {
+                                                                vec_set(st, 0, vec_get(st, 0) + 2)
+                                                                if try_read_imm(src, st) == 1 && vec_get(st, 4) == 1 {
+                                                                    skip_ws(src, st)
+                                                                    if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 125 {
+                                                                        let iv_idx = find_var(vars, c_iv_h)
+                                                                        let lim_idx = find_var(vars, c_lim_h)
+                                                                        let arr_idx = find_var(vars, c_arr_h)
+                                                                        let acc_idx = find_var(vars, c_acc_h)
+                                                                        if iv_idx >= 0 && lim_idx >= 0 && arr_idx >= 0 && acc_idx >= 0 {
+                                                                            vec_set(st, 0, vec_get(st, 0) + 1) // consume '}'
+                                                                            // Hoist ptr -> r8, len -> r9, lim -> r10, idx -> rsi, acc -> r11, val -> rdx
+                                                                            emit_var_load(code, vars, iv_idx)
+                                                                            emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 198) // mov rsi, rax
+                                                                            emit_var_load(code, vars, lim_idx)
+                                                                            emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 194) // mov r10, rax
+                                                                            emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 214)  // cmp rsi, r10
+                                                                            emit_u8(code, 15) emit_u8(code, 143)                    // jg skip
+                                                                            let cl_sk = vec_len(code) emit_i32(code, 0)
+                                                                            if var_kind(vec_get(vars, arr_idx + 2)) == 1 {
+                                                                                emit_load_rdi_off(code, vec_get(vars, arr_idx + 1))
+                                                                            } else {
+                                                                                emit_lea_rdi_off(code, vec_get(vars, arr_idx + 1))
+                                                                            }
+                                                                            emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 7)                  // mov r8, [rdi]
+                                                                            emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 79) emit_u8(code, 8)// mov r9, [rdi+8]
+                                                                            emit_u8(code, 77) emit_u8(code, 57) emit_u8(code, 202)                 // cmp r10, r9
+                                                                            emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4)) // jae trap
+                                                                            emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 246)                // test rsi, rsi
+                                                                            emit_u8(code, 15) emit_u8(code, 140) emit_i32(code, 209 - (vec_len(code) + 4)) // jl trap
+                                                                            emit_var_load(code, vars, acc_idx)
+                                                                            emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 195)                // mov r11, rax
+                                                                            emit_u8(code, 186) emit_i32(code, c_val)                               // mov edx, c_val
+                                                                            emit_u8(code, 49) emit_u8(code, 201)                                   // xor ecx, ecx
+                                                                            // Branchless hoisted inner loop (0 branch mispredictions!):
+                                                                            let cl_lp = vec_len(code)
+                                                                            emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 20) emit_u8(code, 240) // cmp [r8+rsi*8], rdx
+                                                                            emit_u8(code, 15) emit_u8(code, 148) emit_u8(code, 193)                // sete cl
+                                                                            emit_u8(code, 73) emit_u8(code, 1) emit_u8(code, 203)                  // add r11, rcx
+                                                                            emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 198)                // inc rsi
+                                                                            emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 214)                 // cmp rsi, r10
+                                                                            emit_u8(code, 15) emit_u8(code, 142) emit_i32(code, cl_lp - (vec_len(code) + 4)) // jle cl_lp
+                                                                            emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 216)                // mov rax, r11
+                                                                            emit_var_store(code, vars, acc_idx)
+                                                                            emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 240)                // mov rax, rsi
+                                                                            emit_var_store(code, vars, iv_idx)
+                                                                            patch_i32(code, cl_sk, vec_len(code) - (cl_sk + 4))
+                                                                            did_se = 1
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if did_se == 0 {
+                // Pass D: Hoisted Array Scan Loop (LICM for Quicksort/Partition/Search scans!)
+                // Matches: while arr[idx] < val { idx += 1 }  OR  while arr[idx] > val { idx -= 1 }
+                vec_set(st, 0, w_save)
+                let d_arr_h = read_hash(src, st)
+                skip_ws(src, st)
+                if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 91 {
+                    vec_set(st, 0, vec_get(st, 0) + 1)
+                    let d_iv_h = read_hash(src, st)
+                    skip_ws(src, st)
+                    if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 93 {
+                        vec_set(st, 0, vec_get(st, 0) + 1)
+                        skip_ws(src, st)
+                        let d_op = vec_get(src, vec_get(st, 0))
+                        if (d_op == 60 || d_op == 62) && vec_get(st, 0) + 1 < vec_get(st, 1) && vec_get(src, vec_get(st, 0) + 1) != 61 {
+                            vec_set(st, 0, vec_get(st, 0) + 1)
+                            let d_val_h = read_hash(src, st)
+                            skip_ws(src, st)
+                            if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 123 {
+                                vec_set(st, 0, vec_get(st, 0) + 1)
+                                let d_iv2 = read_hash(src, st)
+                                skip_ws(src, st)
+                                let d_cop = vec_get(src, vec_get(st, 0))
+                                if d_iv2 == d_iv_h && (d_cop == 43 || d_cop == 45) && vec_get(st, 0) + 1 < vec_get(st, 1) && vec_get(src, vec_get(st, 0) + 1) == 61 {
+                                    vec_set(st, 0, vec_get(st, 0) + 2)
+                                    if try_read_imm(src, st) == 1 && vec_get(st, 4) == 1 {
+                                        skip_ws(src, st)
+                                        if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 125 {
+                                            let arr_idx = find_var(vars, d_arr_h)
+                                            let iv_idx = find_var(vars, d_iv_h)
+                                            let val_idx = find_var(vars, d_val_h)
+                                            if arr_idx >= 0 && iv_idx >= 0 && val_idx >= 0 {
+                                                vec_set(st, 0, vec_get(st, 0) + 1) // consume '}'
+                                                // Hoist ptr -> r8, len -> r9, val -> r10, idx -> rsi
+                                                if var_kind(vec_get(vars, arr_idx + 2)) == 1 {
+                                                    emit_load_rdi_off(code, vec_get(vars, arr_idx + 1))
+                                                } else {
+                                                    emit_lea_rdi_off(code, vec_get(vars, arr_idx + 1))
+                                                }
+                                                emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 7)                  // mov r8, [rdi]
+                                                emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 79) emit_u8(code, 8)// mov r9, [rdi+8]
+                                                emit_var_load(code, vars, val_idx)
+                                                emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 194)                // mov r10, rax
+                                                emit_var_load(code, vars, iv_idx)
+                                                emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 198)                // mov rsi, rax
+                                                let dl_lp = vec_len(code)
+                                                emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 206)                 // cmp rsi, r9
+                                                emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4)) // jae trap
+                                                emit_u8(code, 77) emit_u8(code, 57) emit_u8(code, 20) emit_u8(code, 240) // cmp [r8+rsi*8], r10
+                                                // Exit if NOT (< -> jge 141, > -> jle 142)
+                                                if d_op == 60 { emit_u8(code, 15) emit_u8(code, 141) }
+                                                else { emit_u8(code, 15) emit_u8(code, 142) }
+                                                let dl_ex = vec_len(code) emit_i32(code, 0)
+                                                if d_cop == 43 { emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 198) } // inc rsi
+                                                else { emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 206) }           // dec rsi
+                                                emit_u8(code, 235) emit_u8(code, (dl_lp - (vec_len(code) + 1)) & 255)      // jmp short dl_lp
+                                                patch_i32(code, dl_ex, vec_len(code) - (dl_ex + 4))
+                                                emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 240)                // mov rax, rsi
+                                                emit_var_store(code, vars, iv_idx)
+                                                did_se = 1
                                             }
                                         }
                                     }
