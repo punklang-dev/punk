@@ -5240,6 +5240,11 @@ fn find_param_idx(pnames: &VecI64, h: i64) -> i64 {
     return -1
 }
 
+import "selfhost/ir.pnk"
+import "selfhost/opt.pnk"
+import "selfhost/regalloc.pnk"
+import "selfhost/ir_x86.pnk"
+
 fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mut VecI64, code: &mut VecI64) -> void {
     while vec_get(st, 0) < vec_get(st, 1) {
         skip_ws(src, st)
@@ -5304,6 +5309,35 @@ fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mu
         }
         skip_ws(src, st)
         let mut body_start = vec_get(st, 0)
+        // Native 4-Phase Optimizing Backend (3-Address IR -> Opt/LICM/BCE/SSE2 -> Linear Scan -> x86-64)
+        let mut did_ir = 0
+        if fname != hash_main() && vec_len(&pnames) <= 6 && body_start < vec_get(st, 1) && vec_get(src, body_start) == 123 {
+            let mut ir_buf = vec_new()
+            let mut ir_meta = vec_filled(6, 0)
+            vec_set(&mut ir_meta, 3, -1)
+            vec_set(&mut ir_meta, 4, -1)
+            vec_set(&mut ir_meta, 5, fname)
+            let mut ir_vars = vec_new()
+            let mut ip = 0
+            while ip < vec_len(&pnames) {
+                let pv = ir_new_vreg(&mut ir_meta)
+                ir_emit(&mut ir_buf, IR_PARAM, pv, ip, 0)
+                ir_def_var(&mut ir_vars, vec_get(&pnames, ip), pv, vec_get(&pis_refs, ip))
+                ip = ip + 1
+            }
+            vec_set(st, 0, body_start + 1)
+            ir_lower_block(src, st, &mut ir_vars, &mut ir_meta, &mut ir_buf)
+            if vec_get(&ir_meta, 2) == 0 {
+                opt_run_all(&mut ir_buf, &mut ir_meta)
+                let mut allow_r12 = 0
+                if vec_len(code) > 0 && vec_get(code, 0) == 76 { allow_r12 = 1 }
+                emit_ir_x86_64(&ir_buf, &ir_meta, allow_r12, patches, code)
+                did_ir = 1
+            } else {
+                vec_set(st, 0, body_start)
+            }
+        }
+        if did_ir == 1 { continue }
         // General Shrink-Wrapping: if first stmt is `if pA == pB { return imm }`, check before frame!
         if use_callee_regs == 1 && vec_len(&pnames) >= 2 && vec_len(&pnames) <= 6 && body_start < vec_get(st, 1) && vec_get(src, body_start) == 123 {
             vec_set(st, 0, body_start + 1)

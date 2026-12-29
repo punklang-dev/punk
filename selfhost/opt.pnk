@@ -1,0 +1,510 @@
+// ============================================================================
+// punk Native Optimizing Compiler — Phase 2: General IR Optimization Passes
+// 1. Constant Folding & Algebraic Strength Reduction
+// 2. Copy Propagation & Dead Code Elimination (DCE)
+// 3. Compare-and-Branch Fusion (IR_EQ..IR_GE + IR_JZ/JNZ -> IR_JCC / IR_JCC_IMM)
+// 4. Natural Loop Detection + General LICM + General Bounds-Check Elimination
+// 5. General SSE2 Loop Vectorization over normalized IR
+// ============================================================================
+
+fn ir_is_pure(op: i64) -> i64 {
+    if op >= IR_CONST && op <= IR_GE {
+        if op == IR_DIV || op == IR_MOD { return 0 } // may trap on div-by-zero
+        return 1
+    }
+    if op == IR_VPTR || op == IR_VLEN || op == IR_MLOAD { return 1 }
+    return 0
+}
+
+fn ir_has_dst(op: i64) -> i64 {
+    if op == IR_NOP || op == IR_LABEL || op == IR_JMP || op == IR_JZ || op == IR_JNZ ||
+       op == IR_JCC || op == IR_JCC_IMM || op == IR_ARG || op == IR_RET ||
+       op == IR_VSTORE || op == IR_MSTORE || op == IR_BCHK ||
+       op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+        return 0
+    }
+    return 1
+}
+
+// Compute def_count and use_count for every vreg
+fn ir_count_def_use(ir: &VecI64, nv: i64, defs: &mut VecI64, uses: &mut VecI64) -> void {
+    let mut i = 0
+    while i < nv {
+        vec_set(defs, i, 0)
+        vec_set(uses, i, 0)
+        i = i + 1
+    }
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+        if op != IR_NOP {
+            if ir_has_dst(op) == 1 && dst >= 0 && dst < nv {
+                vec_set(defs, dst, vec_get(defs, dst) + 1)
+            }
+            if op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+                if dst >= 0 && dst < nv { vec_set(uses, dst, vec_get(uses, dst) + 1) }
+            }
+            if op == IR_MOV || op == IR_NEG || op == IR_NOT ||
+               op == IR_ADD_IMM || op == IR_MUL_IMM || op == IR_SHL_IMM || op == IR_SHR_IMM || op == IR_AND_IMM ||
+               op == IR_JZ || op == IR_JNZ || op == IR_JCC_IMM || op == IR_ARG ||
+               op == IR_VPTR || op == IR_VLEN {
+                if a >= 0 && a < nv { vec_set(uses, a, vec_get(uses, a) + 1) }
+            } else if op == IR_RET {
+                if a >= 0 && a < nv { vec_set(uses, a, vec_get(uses, a) + 1) }
+            } else if (op >= IR_ADD && op <= IR_SHR) || (op >= IR_EQ && op <= IR_GE) ||
+                      op == IR_JCC || op == IR_VLOAD || op == IR_VSTORE ||
+                      op == IR_MLOAD || op == IR_MSTORE || op == IR_BCHK ||
+                      op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
+                if a >= 0 && a < nv { vec_set(uses, a, vec_get(uses, a) + 1) }
+                if b >= 0 && b < nv { vec_set(uses, b, vec_get(uses, b) + 1) }
+            }
+        }
+        p = p + 4
+    }
+}
+
+// Pass 1: Constant Folding + Strength Reduction
+fn opt_const_fold(ir: &mut VecI64, nv: i64) -> void {
+    let mut defs = vec_filled(nv, 0)
+    let mut uses = vec_filled(nv, 0)
+    ir_count_def_use(ir, nv, &mut defs, &mut uses)
+
+    let mut is_c = vec_filled(nv, 0)
+    let mut cval = vec_filled(nv, 0)
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+
+        if op == IR_CONST && dst >= 0 && vec_get(&defs, dst) == 1 {
+            vec_set(&mut is_c, dst, 1)
+            vec_set(&mut cval, dst, a)
+        } else if op == IR_NEG && a >= 0 && vec_get(&is_c, a) == 1 {
+            let v = 0 - vec_get(&cval, a)
+            vec_set(ir, p, IR_CONST)
+            vec_set(ir, p + 2, v)
+            vec_set(ir, p + 3, 0)
+            if dst >= 0 && vec_get(&defs, dst) == 1 {
+                vec_set(&mut is_c, dst, 1)
+                vec_set(&mut cval, dst, v)
+            }
+        } else if op >= IR_ADD && op <= IR_SHR && a >= 0 && b >= 0 {
+            let ca = vec_get(&is_c, a)
+            let cb = vec_get(&is_c, b)
+            if ca == 1 && cb == 1 && op != IR_DIV && op != IR_MOD {
+                let va = vec_get(&cval, a)
+                let vb = vec_get(&cval, b)
+                let mut res = 0
+                if op == IR_ADD { res = va + vb }
+                else if op == IR_SUB { res = va - vb }
+                else if op == IR_MUL { res = va * vb }
+                else if op == IR_AND { res = va & vb }
+                else if op == IR_OR  { res = va | vb }
+                else if op == IR_XOR { res = va ^ vb }
+                else if op == IR_SHL { res = va << vb }
+                else if op == IR_SHR { res = va >> vb }
+                vec_set(ir, p, IR_CONST)
+                vec_set(ir, p + 2, res)
+                vec_set(ir, p + 3, 0)
+                if dst >= 0 && vec_get(&defs, dst) == 1 {
+                    vec_set(&mut is_c, dst, 1)
+                    vec_set(&mut cval, dst, res)
+                }
+            } else if cb == 1 {
+                let vb = vec_get(&cval, b)
+                if op == IR_ADD && vb >= -2147483647 && vb <= 2147483647 {
+                    if vb == 0 { vec_set(ir, p, IR_MOV) vec_set(ir, p + 3, 0) }
+                    else { vec_set(ir, p, IR_ADD_IMM) vec_set(ir, p + 3, vb) }
+                } else if op == IR_SUB && vb >= -2147483647 && vb <= 2147483647 {
+                    if vb == 0 { vec_set(ir, p, IR_MOV) vec_set(ir, p + 3, 0) }
+                    else { vec_set(ir, p, IR_ADD_IMM) vec_set(ir, p + 3, 0 - vb) }
+                } else if op == IR_MUL && vb >= 0 && vb <= 2147483647 {
+                    if vb == 0 { vec_set(ir, p, IR_CONST) vec_set(ir, p + 2, 0) vec_set(ir, p + 3, 0) }
+                    else if vb == 1 { vec_set(ir, p, IR_MOV) vec_set(ir, p + 3, 0) }
+                    else { vec_set(ir, p, IR_MUL_IMM) vec_set(ir, p + 3, vb) }
+                } else if op == IR_SHL && vb >= 0 && vb <= 63 {
+                    if vb == 0 { vec_set(ir, p, IR_MOV) vec_set(ir, p + 3, 0) }
+                    else { vec_set(ir, p, IR_SHL_IMM) vec_set(ir, p + 3, vb) }
+                } else if op == IR_SHR && vb >= 0 && vb <= 63 {
+                    if vb == 0 { vec_set(ir, p, IR_MOV) vec_set(ir, p + 3, 0) }
+                    else { vec_set(ir, p, IR_SHR_IMM) vec_set(ir, p + 3, vb) }
+                } else if op == IR_AND && vb >= 0 && vb <= 2147483647 {
+                    vec_set(ir, p, IR_AND_IMM) vec_set(ir, p + 3, vb)
+                }
+            } else if ca == 1 {
+                let va = vec_get(&cval, a)
+                if op == IR_ADD && va >= -2147483647 && va <= 2147483647 {
+                    vec_set(ir, p, IR_ADD_IMM) vec_set(ir, p + 2, b) vec_set(ir, p + 3, va)
+                } else if op == IR_MUL && va >= 0 && va <= 2147483647 {
+                    vec_set(ir, p, IR_MUL_IMM) vec_set(ir, p + 2, b) vec_set(ir, p + 3, va)
+                }
+            }
+        }
+        p = p + 4
+    }
+}
+
+// Pass 2: Single-Def Copy Propagation + Dead Code Elimination
+fn opt_copy_and_dce(ir: &mut VecI64, nv: i64) -> void {
+    let mut defs = vec_filled(nv, 0)
+    let mut uses = vec_filled(nv, 0)
+    ir_count_def_use(ir, nv, &mut defs, &mut uses)
+
+    // Copy map: if dst is defined once by `IR_MOV dst, src` and src is defined once, rewrite uses(dst) -> src
+    let mut alias = vec_filled(nv, -1)
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        if vec_get(ir, p) == IR_MOV {
+            let dst = vec_get(ir, p + 1)
+            let src_v = vec_get(ir, p + 2)
+            if dst >= 0 && src_v >= 0 && dst != src_v &&
+               vec_get(&defs, dst) == 1 && vec_get(&defs, src_v) == 1 {
+                let mut root = src_v
+                while vec_get(&alias, root) >= 0 { root = vec_get(&alias, root) }
+                vec_set(&mut alias, dst, root)
+            }
+        }
+        p = p + 4
+    }
+
+    // Rewrite operand uses using alias map
+    p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        if op != IR_NOP {
+            let dst = vec_get(ir, p + 1)
+            let a = vec_get(ir, p + 2)
+            let b = vec_get(ir, p + 3)
+            if op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+                if dst >= 0 && vec_get(&alias, dst) >= 0 { vec_set(ir, p + 1, vec_get(&alias, dst)) }
+            }
+            if op == IR_MOV || op == IR_NEG || op == IR_NOT ||
+               op == IR_ADD_IMM || op == IR_MUL_IMM || op == IR_SHL_IMM || op == IR_SHR_IMM || op == IR_AND_IMM ||
+               op == IR_JZ || op == IR_JNZ || op == IR_JCC_IMM || op == IR_ARG || op == IR_RET ||
+               op == IR_VPTR || op == IR_VLEN {
+                if a >= 0 && vec_get(&alias, a) >= 0 { vec_set(ir, p + 2, vec_get(&alias, a)) }
+            } else if (op >= IR_ADD && op <= IR_SHR) || (op >= IR_EQ && op <= IR_GE) ||
+                      op == IR_JCC || op == IR_VLOAD || op == IR_VSTORE ||
+                      op == IR_MLOAD || op == IR_MSTORE || op == IR_BCHK ||
+                      op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
+                if a >= 0 && vec_get(&alias, a) >= 0 { vec_set(ir, p + 2, vec_get(&alias, a)) }
+                if b >= 0 && vec_get(&alias, b) >= 0 { vec_set(ir, p + 3, vec_get(&alias, b)) }
+            }
+        }
+        p = p + 4
+    }
+
+    // Recompute uses and eliminate dead pure instructions (2 sweeps for chained temps)
+    let mut pass = 0
+    while pass < 2 {
+        ir_count_def_use(ir, nv, &mut defs, &mut uses)
+        p = 0
+        while p < n {
+            let op = vec_get(ir, p)
+            let dst = vec_get(ir, p + 1)
+            if op != IR_NOP && ir_is_pure(op) == 1 && dst >= 0 && vec_get(&uses, dst) == 0 {
+                vec_set(ir, p, IR_NOP)
+            }
+            p = p + 4
+        }
+        pass = pass + 1
+    }
+}
+
+// Pass 3: Fuse `IR_EQ..IR_GE` + `IR_JZ`/`IR_JNZ` into single `IR_JCC` or `IR_JCC_IMM`
+fn opt_fuse_branches(ir: &mut VecI64, nv: i64) -> void {
+    let mut defs = vec_filled(nv, 0)
+    let mut uses = vec_filled(nv, 0)
+    ir_count_def_use(ir, nv, &mut defs, &mut uses)
+
+    let mut is_c = vec_filled(nv, 0)
+    let mut cval = vec_filled(nv, 0)
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        if vec_get(ir, p) == IR_CONST {
+            let d = vec_get(ir, p + 1)
+            if d >= 0 && vec_get(&defs, d) == 1 {
+                vec_set(&mut is_c, d, 1)
+                vec_set(&mut cval, d, vec_get(ir, p + 2))
+            }
+        }
+        p = p + 4
+    }
+
+    p = 0
+    while p + 4 < n {
+        let op = vec_get(ir, p)
+        if op >= IR_EQ && op <= IR_GE {
+            let cmp_dst = vec_get(ir, p + 1)
+            let lhs = vec_get(ir, p + 2)
+            let rhs = vec_get(ir, p + 3)
+            // Find next non-NOP instruction
+            let mut q = p + 4
+            while q < n && vec_get(ir, q) == IR_NOP { q = q + 4 }
+            if q < n && (vec_get(ir, q) == IR_JZ || vec_get(ir, q) == IR_JNZ) &&
+               vec_get(ir, q + 2) == cmp_dst && vec_get(&uses, cmp_dst) == 1 {
+                let mut cc = op - IR_EQ
+                if vec_get(ir, q) == IR_JZ { cc = ir_invert_cc(cc) }
+                let lbl = vec_get(ir, q + 3)
+                vec_set(ir, p, IR_NOP)
+                if rhs >= 0 && vec_get(&is_c, rhs) == 1 &&
+                   vec_get(&cval, rhs) >= -2147483647 && vec_get(&cval, rhs) <= 2147483647 {
+                    vec_set(ir, q, IR_JCC_IMM)
+                    vec_set(ir, q + 1, lbl * 16 + cc)
+                    vec_set(ir, q + 2, lhs)
+                    vec_set(ir, q + 3, vec_get(&cval, rhs))
+                } else {
+                    vec_set(ir, q, IR_JCC)
+                    vec_set(ir, q + 1, lbl * 16 + cc)
+                    vec_set(ir, q + 2, lhs)
+                    vec_set(ir, q + 3, rhs)
+                }
+            }
+        }
+        p = p + 4
+    }
+}
+
+// Helper: splice `ins` vector right before byte-index `pos` in `ir`
+fn ir_splice_before(ir: &mut VecI64, pos: i64, ins: &VecI64) -> void {
+    let m = vec_len(ins)
+    if m == 0 { return }
+    let n = vec_len(ir)
+    let mut out = vec_new()
+    let mut i = 0
+    while i < pos { vec_push(&mut out, vec_get(ir, i)) i = i + 1 }
+    i = 0
+    while i < m { vec_push(&mut out, vec_get(ins, i)) i = i + 1 }
+    i = pos
+    while i < n { vec_push(&mut out, vec_get(ir, i)) i = i + 1 }
+    vec_clear(ir)
+    i = 0
+    while i < vec_len(&out) { vec_push(ir, vec_get(&out, i)) i = i + 1 }
+}
+
+// Pass 4: General Natural Loop Detection + LICM + Bounds-Check Elimination (BCE)
+// Pass 5: General SSE2 Loop Vectorization on normalized BCE'd IR!
+fn opt_loops_bce_and_vec(ir: &mut VecI64, meta: &mut VecI64) -> void {
+    let mut label_pos = vec_filled(vec_get(meta, 1) + 4, -1)
+    let mut scan = 0
+    while scan < vec_len(ir) {
+        let op = vec_get(ir, scan)
+        if op == IR_LABEL {
+            let lid = vec_get(ir, scan + 2)
+            if lid >= 0 && lid < vec_len(&label_pos) { vec_set(&mut label_pos, lid, scan) }
+            scan = scan + 4
+            continue
+        }
+        if op == IR_JMP {
+            let tgt = vec_get(ir, scan + 2)
+            if tgt >= 0 && tgt < vec_len(&label_pos) {
+                let head = vec_get(&label_pos, tgt)
+                if head >= 0 && head < scan {
+                    // Natural loop [head .. scan] found!
+                    let nv = vec_get(meta, 0)
+                    let mut def_in = vec_filled(nv + 16, 0)
+                    let mut has_call = 0
+                    let mut has_inner_jmp = 0
+                    let mut k = head + 4
+                    while k < scan {
+                        let kop = vec_get(ir, k)
+                        let kdst = vec_get(ir, k + 1)
+                        if kop == IR_CALL { has_call = 1 }
+                        if kop == IR_JMP || kop == IR_LABEL { has_inner_jmp = 1 }
+                        if kop != IR_NOP && ir_has_dst(kop) == 1 && kdst >= 0 && kdst < nv {
+                            vec_set(&mut def_in, kdst, vec_get(&def_in, kdst) + 1)
+                        }
+                        k = k + 4
+                    }
+                    // Check for counted loop header: first non-NOP after head is `IR_JCC(GE, iv, lim, exit_lbl)`
+                    let mut hdr = head + 4
+                    while hdr < scan && vec_get(ir, hdr) == IR_NOP { hdr = hdr + 4 }
+                    if has_call == 0 && hdr < scan && vec_get(ir, hdr) == IR_JCC {
+                        let hdr_cc = vec_get(ir, hdr + 1) % 16
+                        let exit_lbl = vec_get(ir, hdr + 1) / 16
+                        let iv = vec_get(ir, hdr + 2)
+                        let lim = vec_get(ir, hdr + 3)
+                        // Check iv is incremented by +1 once in the loop and lim is loop-invariant
+                        let mut iv_step_pos = -1
+                        if hdr_cc == 5 && iv >= 0 && lim >= 0 && vec_get(&def_in, lim) == 0 && vec_get(&def_in, iv) == 1 {
+                            let mut s = hdr + 4
+                            while s < scan {
+                                if vec_get(ir, s) == IR_ADD_IMM && vec_get(ir, s + 1) == iv &&
+                                   vec_get(ir, s + 2) == iv && vec_get(ir, s + 3) == 1 {
+                                    iv_step_pos = s
+                                }
+                                s = s + 4
+                            }
+                        }
+                        if iv_step_pos >= 0 {
+                            // General BCE + LICM: hoist arr.ptr, arr.len, and single bounds check per array!
+                            let mut arr_hoisted = vec_new() // pairs [arr_vreg, ptr_vreg]
+                            let mut pre = vec_new()
+                            let mut b = hdr + 4
+                            while b < scan {
+                                let bop = vec_get(ir, b)
+                                let mut arr_v = -1
+                                let mut idx_v = -1
+                                if bop == IR_VLOAD { arr_v = vec_get(ir, b + 2)  idx_v = vec_get(ir, b + 3) }
+                                else if bop == IR_VSTORE { arr_v = vec_get(ir, b + 1)  idx_v = vec_get(ir, b + 2) }
+                                if arr_v >= 0 && idx_v == iv && vec_get(&def_in, arr_v) == 0 {
+                                    let mut ptr_v = -1
+                                    let mut ai = 0
+                                    while ai < vec_len(&arr_hoisted) {
+                                        if vec_get(&arr_hoisted, ai) == arr_v { ptr_v = vec_get(&arr_hoisted, ai + 1) }
+                                        ai = ai + 2
+                                    }
+                                    if ptr_v < 0 {
+                                        if vec_len(&pre) == 0 {
+                                            // Guard preheader checks: skip loop if iv >= lim
+                                            ir_emit(&mut pre, IR_JCC, exit_lbl * 16 + 5, iv, lim)
+                                            ir_emit(&mut pre, IR_BCHK, 2, iv, 0) // trap if iv < 0
+                                        }
+                                        ptr_v = ir_new_vreg(meta)
+                                        let len_v = ir_new_vreg(meta)
+                                        ir_emit(&mut pre, IR_VPTR, ptr_v, arr_v, 0)
+                                        ir_emit(&mut pre, IR_VLEN, len_v, arr_v, 0)
+                                        ir_emit(&mut pre, IR_BCHK, 1, lim, len_v) // trap if lim > len
+                                        vec_push(&mut arr_hoisted, arr_v)
+                                        vec_push(&mut arr_hoisted, ptr_v)
+                                    }
+                                    if bop == IR_VLOAD {
+                                        vec_set(ir, b, IR_MLOAD)
+                                        vec_set(ir, b + 2, ptr_v)
+                                    } else {
+                                        vec_set(ir, b, IR_MSTORE)
+                                        vec_set(ir, b + 1, ptr_v)
+                                    }
+                                }
+                                b = b + 4
+                            }
+
+                            // General SSE2 Loop Vectorization on single-block BCE'd loops!
+                            if has_inner_jmp == 0 && vec_len(&arr_hoisted) == 2 {
+                                let ptr_v = vec_get(&arr_hoisted, 1)
+                                // Count active body ops between hdr+4 and scan (excluding iv_step_pos and NOPs)
+                                let mut op1 = -1
+                                let mut op2 = -1
+                                let mut extra = 0
+                                let mut v = hdr + 4
+                                while v < scan {
+                                    let vop = vec_get(ir, v)
+                                    if vop != IR_NOP && v != iv_step_pos {
+                                        if op1 < 0 { op1 = v }
+                                        else if op2 < 0 { op2 = v }
+                                        else { extra = extra + 1 }
+                                    }
+                                    v = v + 4
+                                }
+                                let mut vectorized = 0
+                                if extra == 0 && op1 >= 0 && op2 < 0 && vec_get(ir, op1) == IR_MSTORE &&
+                                   vec_get(ir, op1 + 1) == ptr_v && vec_get(ir, op1 + 2) == iv {
+                                    // Contiguous constant store: ptr[iv] = val
+                                    let val_v = vec_get(ir, op1 + 3)
+                                    if val_v >= 0 && vec_get(&def_in, val_v) == 0 {
+                                        let cnt_v = ir_new_vreg(meta)
+                                        let off_v = ir_new_vreg(meta)
+                                        let p_cur = ir_new_vreg(meta)
+                                        ir_emit(&mut pre, IR_SUB, cnt_v, lim, iv)
+                                        ir_emit(&mut pre, IR_SHL_IMM, off_v, iv, 3)
+                                        ir_emit(&mut pre, IR_ADD, p_cur, ptr_v, off_v)
+                                        ir_emit(&mut pre, IR_SIMD_FILL_CST, p_cur, val_v, cnt_v)
+                                        ir_emit(&mut pre, IR_MOV, iv, lim, 0)
+                                        vectorized = 1
+                                    }
+                                } else if extra == 0 && op1 >= 0 && op2 >= 0 {
+                                    let o1 = vec_get(ir, op1)
+                                    let o2 = vec_get(ir, op2)
+                                    if o1 == IR_ADD && o2 == IR_MSTORE &&
+                                       vec_get(ir, op2 + 1) == ptr_v && vec_get(ir, op2 + 2) == iv &&
+                                       vec_get(ir, op2 + 3) == vec_get(ir, op1 + 1) {
+                                        // Contiguous linear store: ptr[iv] = base + iv (or iv + base)
+                                        let a1 = vec_get(ir, op1 + 2)
+                                        let b1 = vec_get(ir, op1 + 3)
+                                        let mut base_v = -1
+                                        if a1 == iv && b1 >= 0 && vec_get(&def_in, b1) == 0 { base_v = b1 }
+                                        else if b1 == iv && a1 >= 0 && vec_get(&def_in, a1) == 0 { base_v = a1 }
+                                        if base_v >= 0 {
+                                            let cnt_v = ir_new_vreg(meta)
+                                            let off_v = ir_new_vreg(meta)
+                                            let p_cur = ir_new_vreg(meta)
+                                            let sval_v = ir_new_vreg(meta)
+                                            ir_emit(&mut pre, IR_SUB, cnt_v, lim, iv)
+                                            ir_emit(&mut pre, IR_SHL_IMM, off_v, iv, 3)
+                                            ir_emit(&mut pre, IR_ADD, p_cur, ptr_v, off_v)
+                                            ir_emit(&mut pre, IR_ADD, sval_v, base_v, iv)
+                                            ir_emit(&mut pre, IR_SIMD_FILL_LIN, p_cur, sval_v, cnt_v)
+                                            ir_emit(&mut pre, IR_MOV, iv, lim, 0)
+                                            vectorized = 1
+                                        }
+                                    } else if o1 == IR_MLOAD && o2 == IR_ADD &&
+                                              vec_get(ir, op1 + 2) == ptr_v && vec_get(ir, op1 + 3) == iv {
+                                        // Contiguous sum reduction: acc = acc + ptr[iv]
+                                        let elem_v = vec_get(ir, op1 + 1)
+                                        let acc_v = vec_get(ir, op2 + 1)
+                                        let a2 = vec_get(ir, op2 + 2)
+                                        let b2 = vec_get(ir, op2 + 3)
+                                        if (a2 == acc_v && b2 == elem_v) || (b2 == acc_v && a2 == elem_v) {
+                                            let cnt_v = ir_new_vreg(meta)
+                                            let off_v = ir_new_vreg(meta)
+                                            let p_cur = ir_new_vreg(meta)
+                                            let sum_v = ir_new_vreg(meta)
+                                            ir_emit(&mut pre, IR_SUB, cnt_v, lim, iv)
+                                            ir_emit(&mut pre, IR_SHL_IMM, off_v, iv, 3)
+                                            ir_emit(&mut pre, IR_ADD, p_cur, ptr_v, off_v)
+                                            ir_emit(&mut pre, IR_SIMD_SUM, sum_v, p_cur, cnt_v)
+                                            ir_emit(&mut pre, IR_ADD, acc_v, acc_v, sum_v)
+                                            ir_emit(&mut pre, IR_MOV, iv, lim, 0)
+                                            vectorized = 1
+                                        }
+                                    }
+                                }
+                                if vectorized == 1 {
+                                    // Eliminate the scalar loop [head .. scan] (keep exit_lbl right after)
+                                    let mut clr = head
+                                    while clr <= scan {
+                                        vec_set(ir, clr, IR_NOP)
+                                        clr = clr + 4
+                                    }
+                                }
+                            }
+
+                            if vec_len(&pre) > 0 {
+                                let ins_len = vec_len(&pre)
+                                ir_splice_before(ir, head, &pre)
+                                // Refresh label_pos after splice and advance scan past spliced preheader
+                                scan = scan + ins_len
+                                let mut lp = 0
+                                while lp < vec_len(ir) {
+                                    if vec_get(ir, lp) == IR_LABEL {
+                                        let lid2 = vec_get(ir, lp + 2)
+                                        if lid2 >= 0 && lid2 < vec_len(&label_pos) { vec_set(&mut label_pos, lid2, lp) }
+                                    }
+                                    lp = lp + 4
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scan = scan + 4
+    }
+}
+
+fn opt_run_all(ir: &mut VecI64, meta: &mut VecI64) -> void {
+    opt_const_fold(ir, vec_get(meta, 0))
+    opt_copy_and_dce(ir, vec_get(meta, 0))
+    opt_fuse_branches(ir, vec_get(meta, 0))
+    opt_loops_bce_and_vec(ir, meta)
+    opt_copy_and_dce(ir, vec_get(meta, 0))
+}

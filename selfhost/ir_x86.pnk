@@ -1,0 +1,673 @@
+// ============================================================================
+// punk Native Optimizing Compiler — Phase 4: x86-64 IR Code Generator
+// Emits clean, direct register-to-register x86-64 machine code from optimized
+// 3-address IR + Linear Scan register assignments, including SSE2 SIMD ops.
+// ============================================================================
+
+fn x86_mov_rr(code: &mut VecI64, dst: i64, src: i64) -> void {
+    if dst == src { return }
+    let rex = 72 + (src / 8) * 4 + (dst / 8)
+    let modrm = 192 + (src % 8) * 8 + (dst % 8)
+    emit_u8(code, rex) emit_u8(code, 137) emit_u8(code, modrm)
+}
+
+// opc: 1=add, 41=sub, 33=and, 9=or, 49=xor, 57=cmp
+fn x86_alu_rr(code: &mut VecI64, opc: i64, dst: i64, src: i64) -> void {
+    let rex = 72 + (src / 8) * 4 + (dst / 8)
+    let modrm = 192 + (src % 8) * 8 + (dst % 8)
+    emit_u8(code, rex) emit_u8(code, opc) emit_u8(code, modrm)
+}
+
+fn x86_imul_rr(code: &mut VecI64, dst: i64, src: i64) -> void {
+    let rex = 72 + (dst / 8) * 4 + (src / 8)
+    let modrm = 192 + (dst % 8) * 8 + (src % 8)
+    emit_u8(code, rex) emit_u8(code, 15) emit_u8(code, 175) emit_u8(code, modrm)
+}
+
+fn x86_mov_ri(code: &mut VecI64, dst: i64, imm: i64) -> void {
+    if imm == 0 {
+        // xor r32, r32 (zero-extends to 64-bit!)
+        let mut rex = 0
+        if dst >= 8 { rex = 69 }
+        if rex != 0 { emit_u8(code, rex) }
+        emit_u8(code, 49) emit_u8(code, 192 + (dst % 8) * 8 + (dst % 8))
+    } else if imm > 0 && imm <= 2147483647 {
+        if dst >= 8 { emit_u8(code, 65) }
+        emit_u8(code, 184 + (dst % 8)) emit_i32(code, imm)
+    } else if imm >= -2147483648 && imm < 0 {
+        emit_u8(code, 72 + (dst / 8)) emit_u8(code, 199) emit_u8(code, 192 + (dst % 8)) emit_i32(code, imm)
+    } else {
+        emit_u8(code, 72 + (dst / 8)) emit_u8(code, 184 + (dst % 8)) emit_u64(code, imm)
+    }
+}
+
+// subop: 0=add, 4=and, 5=sub, 7=cmp
+fn x86_alu_ri(code: &mut VecI64, subop: i64, dst: i64, imm: i64) -> void {
+    let rex = 72 + (dst / 8)
+    let modrm = 192 + subop * 8 + (dst % 8)
+    if imm >= -128 && imm <= 127 {
+        emit_u8(code, rex) emit_u8(code, 131) emit_u8(code, modrm) emit_u8(code, imm & 255)
+    } else {
+        emit_u8(code, rex) emit_u8(code, 129) emit_u8(code, modrm) emit_i32(code, imm)
+    }
+}
+
+// subop: 4=shl, 7=sar
+fn x86_shift_ri(code: &mut VecI64, subop: i64, dst: i64, sh: i64) -> void {
+    let rex = 72 + (dst / 8)
+    let modrm = 192 + subop * 8 + (dst % 8)
+    if sh == 1 {
+        emit_u8(code, rex) emit_u8(code, 209) emit_u8(code, modrm)
+    } else {
+        emit_u8(code, rex) emit_u8(code, 193) emit_u8(code, modrm) emit_u8(code, sh & 63)
+    }
+}
+
+fn x86_load_spill(code: &mut VecI64, reg: i64, off: i64) -> void {
+    emit_u8(code, 72 + (reg / 8) * 4)
+    emit_u8(code, 139)
+    emit_u8(code, 128 + (reg % 8) * 8 + 5)
+    emit_i32(code, off)
+}
+
+fn x86_store_spill(code: &mut VecI64, off: i64, reg: i64) -> void {
+    emit_u8(code, 72 + (reg / 8) * 4)
+    emit_u8(code, 137)
+    emit_u8(code, 128 + (reg % 8) * 8 + 5)
+    emit_i32(code, off)
+}
+
+fn x86_push_r(code: &mut VecI64, reg: i64) -> void {
+    if reg >= 8 { emit_u8(code, 65) }
+    emit_u8(code, 80 + (reg % 8))
+}
+
+fn x86_pop_r(code: &mut VecI64, reg: i64) -> void {
+    if reg >= 8 { emit_u8(code, 65) }
+    emit_u8(code, 88 + (reg % 8))
+}
+
+// Load vreg `v` into physical register `preg` (no-op if already there!)
+fn ir_load_to(code: &mut VecI64, loc: &VecI64, v: i64, preg: i64) -> void {
+    let l = vec_get(loc, v)
+    if l >= 0 { x86_mov_rr(code, preg, l) }
+    else { x86_load_spill(code, preg, l) }
+}
+
+// Store physical register `preg` into vreg `v` (no-op if already there!)
+fn ir_store_from(code: &mut VecI64, loc: &VecI64, v: i64, preg: i64) -> void {
+    let l = vec_get(loc, v)
+    if l >= 0 { x86_mov_rr(code, l, preg) }
+    else { x86_store_spill(code, l, preg) }
+}
+
+// Return physical reg if v is in a hardware reg, else load into scratch and return scratch
+fn ir_as_reg(code: &mut VecI64, loc: &VecI64, v: i64, scratch: i64) -> i64 {
+    let l = vec_get(loc, v)
+    if l >= 0 { return l }
+    x86_load_spill(code, scratch, l)
+    return scratch
+}
+
+fn x86_cc_opcode(cc: i64) -> i64 {
+    if cc == 0 { return 132 } // je
+    if cc == 1 { return 133 } // jne
+    if cc == 2 { return 140 } // jl
+    if cc == 3 { return 142 } // jle
+    if cc == 4 { return 143 } // jg
+    return 141                // jge
+}
+
+fn x86_setcc_opcode(cc: i64) -> i64 {
+    if cc == 0 { return 148 } // sete
+    if cc == 1 { return 149 } // setne
+    if cc == 2 { return 156 } // setl
+    if cc == 3 { return 158 } // setle
+    if cc == 4 { return 159 } // setg
+    return 157                // setge
+}
+
+fn x86_abi_param_reg(idx: i64) -> i64 {
+    if idx == 0 { return 7 } // rdi
+    if idx == 1 { return 6 } // rsi
+    if idx == 2 { return 2 } // rdx
+    if idx == 3 { return 1 } // rcx
+    if idx == 4 { return 8 } // r8
+    return 9                 // r9
+}
+
+fn x86_emit_epilogue(code: &mut VecI64, callee_mask: i64, frame_sz: i64) -> void {
+    // Restore callee-saved registers in reverse order, tear down frame, ret
+    if frame_sz > 0 {
+        emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 236) // mov rsp, rbp
+    }
+    if (callee_mask & (1 << 15)) != 0 { x86_pop_r(code, 15) }
+    if (callee_mask & (1 << 14)) != 0 { x86_pop_r(code, 14) }
+    if (callee_mask & (1 << 13)) != 0 { x86_pop_r(code, 13) }
+    if (callee_mask & (1 << 12)) != 0 { x86_pop_r(code, 12) }
+    if (callee_mask & (1 << 3)) != 0  { x86_pop_r(code, 3) }
+    if frame_sz > 0 { x86_pop_r(code, 5) } // pop rbp
+    emit_u8(code, 195) // ret
+}
+
+// Emit entire optimized IR function to x86-64 machine code!
+fn emit_ir_x86_64(ir: &VecI64, meta: &VecI64, allow_r12: i64, patches: &mut VecI64, code: &mut VecI64) -> void {
+    let nv = vec_get(meta, 0)
+    let nl = vec_get(meta, 1)
+    let mut loc = vec_filled(nv + 1, 0)
+    let mut ra_out = vec_new()
+    regalloc_linear_scan(ir, meta, allow_r12, &mut loc, &mut ra_out)
+
+    let callee_mask = vec_get(&ra_out, 0)
+    let spill_bytes = vec_get(&ra_out, 1)
+
+    // Count callee pushes + check if any call exists (for 16B stack alignment!)
+    let mut n_callee = 0
+    if (callee_mask & (1 << 3)) != 0  { n_callee = n_callee + 1 }
+    if (callee_mask & (1 << 12)) != 0 { n_callee = n_callee + 1 }
+    if (callee_mask & (1 << 13)) != 0 { n_callee = n_callee + 1 }
+    if (callee_mask & (1 << 14)) != 0 { n_callee = n_callee + 1 }
+    if (callee_mask & (1 << 15)) != 0 { n_callee = n_callee + 1 }
+
+    let mut has_call = 0
+    let n = vec_len(ir)
+    let mut pi = 0
+    while pi < n {
+        if vec_get(ir, pi) == IR_CALL { has_call = 1  break }
+        pi = pi + 4
+    }
+
+    // Determine stack frame size (0 if leaf function with 0 spills!)
+    let mut frame_sz = spill_bytes
+    if frame_sz > 0 || has_call == 1 {
+        let mut need = frame_sz
+        if need < 8 && (n_callee % 2) == 1 { need = 8 }
+        // With push rbp (8B) + n_callee*8B + sub rsp, need + return addr (8B):
+        // Total pushed = 16 + n_callee*8 + need -> must be 0 mod 16
+        let total = (n_callee * 8) + need
+        if (total % 16) != 0 { need = need + (16 - (total % 16)) }
+        frame_sz = need
+        if frame_sz == 0 && spill_bytes > 0 { frame_sz = 16 }
+    }
+
+    // Emit minimal prologue: only push rbp / callee-saved regs actually used!
+    if frame_sz > 0 { x86_push_r(code, 5) } // push rbp
+    if (callee_mask & (1 << 3)) != 0  { x86_push_r(code, 3) }
+    if (callee_mask & (1 << 12)) != 0 { x86_push_r(code, 12) }
+    if (callee_mask & (1 << 13)) != 0 { x86_push_r(code, 13) }
+    if (callee_mask & (1 << 14)) != 0 { x86_push_r(code, 14) }
+    if (callee_mask & (1 << 15)) != 0 { x86_push_r(code, 15) }
+    if frame_sz > 0 {
+        emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 229) // mov rbp, rsp
+        if frame_sz <= 127 {
+            emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 236) emit_u8(code, frame_sz)
+        } else {
+            emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_i32(code, frame_sz)
+        }
+    }
+
+    // Safe parallel move for incoming IR_PARAM instructions at start of IR
+    let mut p_vregs = vec_new()
+    let mut p_idxs = vec_new()
+    let mut scan = 0
+    while scan < n && vec_get(ir, scan) == IR_PARAM {
+        vec_push(&mut p_vregs, vec_get(ir, scan + 1))
+        vec_push(&mut p_idxs, vec_get(ir, scan + 2))
+        scan = scan + 4
+    }
+    let np = vec_len(&p_vregs)
+    if np > 0 {
+        // Check if any param destination is in another param's ABI register
+        let mut need_stack_shuffle = 0
+        let mut i = 0
+        while i < np {
+            let dl = vec_get(&loc, vec_get(&p_vregs, i))
+            let sr = x86_abi_param_reg(vec_get(&p_idxs, i))
+            if dl >= 0 && dl != sr && (dl == 6 || dl == 7 || dl == 8 || dl == 9 || dl == 1 || dl == 2) {
+                need_stack_shuffle = 1
+            }
+            i = i + 1
+        }
+        if need_stack_shuffle == 1 {
+            i = 0
+            while i < np {
+                x86_push_r(code, x86_abi_param_reg(vec_get(&p_idxs, i)))
+                i = i + 1
+            }
+            i = np - 1
+            while i >= 0 {
+                let dl = vec_get(&loc, vec_get(&p_vregs, i))
+                if dl >= 0 { x86_pop_r(code, dl) }
+                else { x86_pop_r(code, 0) x86_store_spill(code, dl, 0) }
+                i = i - 1
+            }
+        } else {
+            i = 0
+            while i < np {
+                let sr = x86_abi_param_reg(vec_get(&p_idxs, i))
+                ir_store_from(code, &loc, vec_get(&p_vregs, i), sr)
+                i = i + 1
+            }
+        }
+    }
+
+    // Label offset table & branch patch list (pairs [patch_off, label_id])
+    let mut lbl_off = vec_filled(nl + 4, -1)
+    let mut br_patches = vec_new()
+    let mut call_args = vec_new() // collects IR_ARG vregs before IR_CALL
+
+    // Main instruction emission loop
+    let mut p = scan
+    while p < n {
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+
+        if op == IR_NOP {
+            // eliminated
+        } else if op == IR_LABEL {
+            vec_set(&mut lbl_off, a, vec_len(code))
+        } else if op == IR_CONST {
+            let dl = vec_get(&loc, dst)
+            if dl >= 0 { x86_mov_ri(code, dl, a) }
+            else { x86_mov_ri(code, 0, a) x86_store_spill(code, dl, 0) }
+        } else if op == IR_MOV {
+            let dl = vec_get(&loc, dst)
+            let sl = vec_get(&loc, a)
+            if dl >= 0 && sl >= 0 { x86_mov_rr(code, dl, sl) }
+            else if dl >= 0 { x86_load_spill(code, dl, sl) }
+            else if sl >= 0 { x86_store_spill(code, dl, sl) }
+            else if dl != sl { x86_load_spill(code, 0, sl) x86_store_spill(code, dl, 0) }
+        } else if op == IR_ADD || op == IR_SUB || op == IR_AND || op == IR_OR || op == IR_XOR {
+            let mut opc = 1
+            if op == IR_SUB { opc = 41 }
+            else if op == IR_AND { opc = 33 }
+            else if op == IR_OR  { opc = 9 }
+            else if op == IR_XOR { opc = 49 }
+            let dl = vec_get(&loc, dst)
+            let al = vec_get(&loc, a)
+            let bl = vec_get(&loc, b)
+            if dl >= 0 && dl == al && bl >= 0 {
+                x86_alu_rr(code, opc, dl, bl)
+            } else if dl >= 0 && dl != bl {
+                ir_load_to(code, &loc, a, dl)
+                let br = ir_as_reg(code, &loc, b, 0)
+                x86_alu_rr(code, opc, dl, br)
+            } else {
+                ir_load_to(code, &loc, a, 0)
+                let br = ir_as_reg(code, &loc, b, 1)
+                x86_alu_rr(code, opc, 0, br)
+                ir_store_from(code, &loc, dst, 0)
+            }
+        } else if op == IR_MUL {
+            let dl = vec_get(&loc, dst)
+            let al = vec_get(&loc, a)
+            let bl = vec_get(&loc, b)
+            if dl >= 0 && dl == al && bl >= 0 {
+                x86_imul_rr(code, dl, bl)
+            } else if dl >= 0 && dl != bl {
+                ir_load_to(code, &loc, a, dl)
+                let br = ir_as_reg(code, &loc, b, 0)
+                x86_imul_rr(code, dl, br)
+            } else {
+                ir_load_to(code, &loc, a, 0)
+                let br = ir_as_reg(code, &loc, b, 1)
+                x86_imul_rr(code, 0, br)
+                ir_store_from(code, &loc, dst, 0)
+            }
+        } else if op == IR_DIV || op == IR_MOD {
+            ir_load_to(code, &loc, a, 0) // rax
+            ir_load_to(code, &loc, b, 1) // rcx
+            // Div-by-zero trap -> exit 103
+            emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 201)                     // test rcx, rcx
+            emit_u8(code, 117) emit_u8(code, 16)                                        // jnz +16
+            emit_u8(code, 72) emit_u8(code, 199) emit_u8(code, 199) emit_i32(code, 103)
+            emit_u8(code, 72) emit_u8(code, 199) emit_u8(code, 192) emit_i32(code, 60)
+            emit_u8(code, 15) emit_u8(code, 5)
+            emit_u8(code, 72) emit_u8(code, 153)                                        // cqo
+            emit_u8(code, 72) emit_u8(code, 247) emit_u8(code, 249)                     // idiv rcx
+            if op == IR_DIV { ir_store_from(code, &loc, dst, 0) }
+            else { ir_store_from(code, &loc, dst, 2) }
+        } else if op == IR_SHL || op == IR_SHR {
+            ir_load_to(code, &loc, a, 0)
+            ir_load_to(code, &loc, b, 1) // rcx (%cl)
+            if op == IR_SHL { emit_u8(code, 72) emit_u8(code, 211) emit_u8(code, 224) }
+            else { emit_u8(code, 72) emit_u8(code, 211) emit_u8(code, 248) }
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_NEG {
+            let dl = vec_get(&loc, dst)
+            if dl >= 0 {
+                ir_load_to(code, &loc, a, dl)
+                emit_u8(code, 72 + (dl / 8)) emit_u8(code, 247) emit_u8(code, 216 + (dl % 8)) // neg reg
+            } else {
+                ir_load_to(code, &loc, a, 0)
+                emit_u8(code, 72) emit_u8(code, 247) emit_u8(code, 216)
+                ir_store_from(code, &loc, dst, 0)
+            }
+        } else if op == IR_NOT {
+            ir_load_to(code, &loc, a, 0)
+            emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192) // test rax, rax
+            emit_u8(code, 15) emit_u8(code, 148) emit_u8(code, 192) // sete al
+            emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 192) // movzx rax, al
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_ADD_IMM {
+            let dl = vec_get(&loc, dst)
+            if dl >= 0 {
+                ir_load_to(code, &loc, a, dl)
+                if b != 0 { x86_alu_ri(code, 0, dl, b) }
+            } else {
+                ir_load_to(code, &loc, a, 0)
+                if b != 0 { x86_alu_ri(code, 0, 0, b) }
+                ir_store_from(code, &loc, dst, 0)
+            }
+        } else if op == IR_MUL_IMM {
+            let dl = vec_get(&loc, dst)
+            let target = 0
+            let mut tr = target
+            if dl >= 0 { tr = dl }
+            ir_load_to(code, &loc, a, tr)
+            if b == 2 { x86_shift_ri(code, 4, tr, 1) }
+            else if b == 4 { x86_shift_ri(code, 4, tr, 2) }
+            else if b == 8 { x86_shift_ri(code, 4, tr, 3) }
+            else if b == 16 { x86_shift_ri(code, 4, tr, 4) }
+            else if b >= -128 && b <= 127 {
+                // imulq $imm8, tr, tr
+                emit_u8(code, 72 + (tr / 8) * 5) emit_u8(code, 107) emit_u8(code, 192 + (tr % 8) * 9) emit_u8(code, b & 255)
+            } else {
+                // imulq $imm32, tr, tr
+                emit_u8(code, 72 + (tr / 8) * 5) emit_u8(code, 105) emit_u8(code, 192 + (tr % 8) * 9) emit_i32(code, b)
+            }
+            if dl < 0 { ir_store_from(code, &loc, dst, 0) }
+        } else if op == IR_SHL_IMM || op == IR_SHR_IMM {
+            let subop = 4
+            let mut so = subop
+            if op == IR_SHR_IMM { so = 7 }
+            let dl = vec_get(&loc, dst)
+            if dl >= 0 {
+                ir_load_to(code, &loc, a, dl)
+                if b != 0 { x86_shift_ri(code, so, dl, b) }
+            } else {
+                ir_load_to(code, &loc, a, 0)
+                if b != 0 { x86_shift_ri(code, so, 0, b) }
+                ir_store_from(code, &loc, dst, 0)
+            }
+        } else if op == IR_AND_IMM {
+            let dl = vec_get(&loc, dst)
+            if dl >= 0 {
+                ir_load_to(code, &loc, a, dl)
+                x86_alu_ri(code, 4, dl, b)
+            } else {
+                ir_load_to(code, &loc, a, 0)
+                x86_alu_ri(code, 4, 0, b)
+                ir_store_from(code, &loc, dst, 0)
+            }
+        } else if op >= IR_EQ && op <= IR_GE {
+            let ar = ir_as_reg(code, &loc, a, 0)
+            let br = ir_as_reg(code, &loc, b, 1)
+            x86_alu_rr(code, 57, ar, br) // cmp ar, br
+            emit_u8(code, 15) emit_u8(code, x86_setcc_opcode(op - IR_EQ)) emit_u8(code, 192)
+            emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 192)
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_JMP {
+            emit_u8(code, 233)
+            vec_push(&mut br_patches, vec_len(code))
+            vec_push(&mut br_patches, a)
+            emit_i32(code, 0)
+        } else if op == IR_JZ || op == IR_JNZ {
+            let ar = ir_as_reg(code, &loc, a, 0)
+            // test ar, ar
+            emit_u8(code, 72 + (ar / 8) * 5) emit_u8(code, 133) emit_u8(code, 192 + (ar % 8) * 9)
+            emit_u8(code, 15)
+            if op == IR_JZ { emit_u8(code, 132) } else { emit_u8(code, 133) }
+            vec_push(&mut br_patches, vec_len(code))
+            vec_push(&mut br_patches, b)
+            emit_i32(code, 0)
+        } else if op == IR_JCC {
+            let lbl = dst / 16
+            let cc = dst % 16
+            let ar = ir_as_reg(code, &loc, a, 0)
+            let br = ir_as_reg(code, &loc, b, 1)
+            x86_alu_rr(code, 57, ar, br)
+            emit_u8(code, 15) emit_u8(code, x86_cc_opcode(cc))
+            vec_push(&mut br_patches, vec_len(code))
+            vec_push(&mut br_patches, lbl)
+            emit_i32(code, 0)
+        } else if op == IR_JCC_IMM {
+            let lbl = dst / 16
+            let cc = dst % 16
+            let ar = ir_as_reg(code, &loc, a, 0)
+            if b == 0 && (cc == 0 || cc == 1) {
+                emit_u8(code, 72 + (ar / 8) * 5) emit_u8(code, 133) emit_u8(code, 192 + (ar % 8) * 9)
+            } else {
+                x86_alu_ri(code, 7, ar, b)
+            }
+            emit_u8(code, 15) emit_u8(code, x86_cc_opcode(cc))
+            vec_push(&mut br_patches, vec_len(code))
+            vec_push(&mut br_patches, lbl)
+            emit_i32(code, 0)
+        } else if op == IR_ARG {
+            vec_push(&mut call_args, a)
+        } else if op == IR_CALL {
+            let ac = vec_len(&call_args)
+            // Check if any arg lives in a caller-saved ABI reg that an earlier move would overwrite
+            let mut need_shuf = 0
+            let mut ai = 0
+            while ai < ac {
+                let al = vec_get(&loc, vec_get(&call_args, ai))
+                if al >= 0 && (al == 6 || al == 7 || al == 8 || al == 9 || al == 1 || al == 2) {
+                    if al != x86_abi_param_reg(ai) { need_shuf = 1 }
+                }
+                ai = ai + 1
+            }
+            if need_shuf == 1 {
+                ai = 0
+                while ai < ac {
+                    let av = vec_get(&call_args, ai)
+                    let al = vec_get(&loc, av)
+                    if al >= 0 { x86_push_r(code, al) }
+                    else { x86_load_spill(code, 0, al) x86_push_r(code, 0) }
+                    ai = ai + 1
+                }
+                ai = ac - 1
+                while ai >= 0 {
+                    x86_pop_r(code, x86_abi_param_reg(ai))
+                    ai = ai - 1
+                }
+            } else {
+                ai = 0
+                while ai < ac {
+                    ir_load_to(code, &loc, vec_get(&call_args, ai), x86_abi_param_reg(ai))
+                    ai = ai + 1
+                }
+            }
+            vec_clear(&mut call_args)
+            if emit_rt_builtin(code, a) == 0 {
+                emit_u8(code, 232)
+                vec_push(patches, a)
+                vec_push(patches, vec_len(code))
+                vec_push(patches, ac)
+                emit_i32(code, 0)
+            }
+            if dst >= 0 { ir_store_from(code, &loc, dst, 0) }
+        } else if op == IR_RET {
+            if a >= 0 { ir_load_to(code, &loc, a, 0) }
+            else { x86_mov_ri(code, 0, 0) }
+            x86_emit_epilogue(code, callee_mask, frame_sz)
+        } else if op == IR_VPTR {
+            ir_load_to(code, &loc, a, 0)
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 0) // mov rax, [rax]
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_VLEN {
+            ir_load_to(code, &loc, a, 0)
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 64) emit_u8(code, 8) // mov rax, [rax+8]
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_BCHK {
+            let ar = ir_as_reg(code, &loc, a, 0)
+            if dst == 2 {
+                // trap if ar < 0
+                emit_u8(code, 72 + (ar / 8) * 5) emit_u8(code, 133) emit_u8(code, 192 + (ar % 8) * 9)
+                emit_u8(code, 15) emit_u8(code, 140) emit_i32(code, 209 - (vec_len(code) + 4)) // jl 209
+            } else {
+                let br = ir_as_reg(code, &loc, b, 1)
+                x86_alu_rr(code, 57, ar, br) // cmp ar, br
+                if dst == 0 {
+                    emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4)) // jae 209
+                } else {
+                    emit_u8(code, 15) emit_u8(code, 135) emit_i32(code, 209 - (vec_len(code) + 4)) // ja 209
+                }
+            }
+        } else if op == IR_VLOAD {
+            ir_load_to(code, &loc, a, 0) // rax = &vec
+            ir_load_to(code, &loc, b, 1) // rcx = idx
+            emit_u8(code, 72) emit_u8(code, 59) emit_u8(code, 72) emit_u8(code, 8) // cmp rcx, [rax+8]
+            emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4)) // jae 209
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 0) // mov rax, [rax]
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 200) // mov rax, [rax+rcx*8]
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_VSTORE {
+            ir_load_to(code, &loc, dst, 0) // rax = &vec
+            ir_load_to(code, &loc, a, 1)   // rcx = idx
+            ir_load_to(code, &loc, b, 2)   // rdx = val
+            emit_u8(code, 72) emit_u8(code, 59) emit_u8(code, 72) emit_u8(code, 8) // cmp rcx, [rax+8]
+            emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4)) // jae 209
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 0) // mov rax, [rax]
+            emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 20) emit_u8(code, 200) // mov [rax+rcx*8], rdx
+        } else if op == IR_MLOAD {
+            ir_load_to(code, &loc, a, 0) // rax = ptr
+            ir_load_to(code, &loc, b, 1) // rcx = idx
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 200) // mov rax, [rax+rcx*8]
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_MSTORE {
+            ir_load_to(code, &loc, dst, 0) // rax = ptr
+            ir_load_to(code, &loc, a, 1)   // rcx = idx
+            ir_load_to(code, &loc, b, 2)   // rdx = val
+            emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 20) emit_u8(code, 200) // mov [rax+rcx*8], rdx
+        } else if op == IR_SIMD_FILL_CST {
+            // Safe shuffle: push dst(ptr), a(val), b(cnt) -> pop rcx, rax, rdi; rep stosq!
+            let dl = vec_get(&loc, dst)
+            let al = vec_get(&loc, a)
+            let bl = vec_get(&loc, b)
+            if dl >= 0 { x86_push_r(code, dl) } else { x86_load_spill(code, 0, dl) x86_push_r(code, 0) }
+            if al >= 0 { x86_push_r(code, al) } else { x86_load_spill(code, 0, al) x86_push_r(code, 0) }
+            if bl >= 0 { x86_push_r(code, bl) } else { x86_load_spill(code, 0, bl) x86_push_r(code, 0) }
+            x86_pop_r(code, 1) // rcx = cnt
+            x86_pop_r(code, 0) // rax = val
+            x86_pop_r(code, 7) // rdi = ptr
+            emit_u8(code, 243) emit_u8(code, 72) emit_u8(code, 171) // rep stosq
+        } else if op == IR_SIMD_FILL_LIN {
+            // Safe shuffle: push dst(ptr), a(start_val), b(cnt) -> pop rcx, rax, r8; 8x unrolled 128-bit SSE2!
+            let dl = vec_get(&loc, dst)
+            let al = vec_get(&loc, a)
+            let bl = vec_get(&loc, b)
+            if dl >= 0 { x86_push_r(code, dl) } else { x86_load_spill(code, 0, dl) x86_push_r(code, 0) }
+            if al >= 0 { x86_push_r(code, al) } else { x86_load_spill(code, 0, al) x86_push_r(code, 0) }
+            if bl >= 0 { x86_push_r(code, bl) } else { x86_load_spill(code, 0, bl) x86_push_r(code, 0) }
+            x86_pop_r(code, 1) // rcx = cnt
+            x86_pop_r(code, 0) // rax = start_val
+            x86_pop_r(code, 8) // r8 = ptr
+            emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 249) emit_u8(code, 8) // cmp rcx, 8
+            emit_u8(code, 15) emit_u8(code, 140)                                     // jl tail
+            let sl_tl = vec_len(code) emit_i32(code, 0)
+            emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 110) emit_u8(code, 192) // movq xmm0, rax
+            emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 80) emit_u8(code, 1)                      // lea rdx, [rax+1]
+            emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 110) emit_u8(code, 234) // movq xmm5, rdx
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 108) emit_u8(code, 197)                   // punpcklqdq xmm0, xmm5
+            emit_u8(code, 186) emit_i32(code, 2)
+            emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 110) emit_u8(code, 234)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 108) emit_u8(code, 237)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 111) emit_u8(code, 200)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 205)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 111) emit_u8(code, 209)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 213)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 111) emit_u8(code, 218)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 221)
+            emit_u8(code, 186) emit_i32(code, 8)
+            emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 110) emit_u8(code, 226)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 108) emit_u8(code, 228)
+            let sl_lp = vec_len(code)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 127) emit_u8(code, 0)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 127) emit_u8(code, 72) emit_u8(code, 16)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 127) emit_u8(code, 80) emit_u8(code, 32)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 127) emit_u8(code, 88) emit_u8(code, 48)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 196)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 204)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 212)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 220)
+            emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 192) emit_u8(code, 64)
+            emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 233) emit_u8(code, 8)
+            emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 249) emit_u8(code, 8)
+            emit_u8(code, 125) emit_u8(code, (sl_lp - (vec_len(code) + 1)) & 255)
+            emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 126) emit_u8(code, 192) // movq rax, xmm0
+            patch_i32(code, sl_tl, vec_len(code) - (sl_tl + 4))
+            emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 201) // test rcx, rcx
+            emit_u8(code, 126) emit_u8(code, 15)                    // jle +15 (skip 15B tail loop)
+            let sl_t2 = vec_len(code)
+            emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 0)                   // mov [r8], rax (3B)
+            emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 192)                 // inc rax (3B)
+            emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 192) emit_u8(code, 8)// add r8, 8 (4B)
+            emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 201)                 // dec rcx (3B)
+            emit_u8(code, 117) emit_u8(code, (sl_t2 - (vec_len(code) + 1)) & 255)   // jnz short (2B) -> total 15B!
+        } else if op == IR_SIMD_SUM {
+            // Safe shuffle: push a(ptr), b(cnt) -> pop rcx, r8; 8x unrolled 128-bit SSE2 4-accumulator sum!
+            let al = vec_get(&loc, a)
+            let bl = vec_get(&loc, b)
+            if al >= 0 { x86_push_r(code, al) } else { x86_load_spill(code, 0, al) x86_push_r(code, 0) }
+            if bl >= 0 { x86_push_r(code, bl) } else { x86_load_spill(code, 0, bl) x86_push_r(code, 0) }
+            x86_pop_r(code, 1) // rcx = cnt
+            x86_pop_r(code, 8) // r8 = ptr
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 239) emit_u8(code, 192) // pxor xmm0
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 239) emit_u8(code, 201) // pxor xmm1
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 239) emit_u8(code, 210) // pxor xmm2
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 239) emit_u8(code, 219) // pxor xmm3
+            emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 249) emit_u8(code, 8)   // cmp rcx, 8
+            emit_u8(code, 15) emit_u8(code, 140)                                       // jl tail
+            let ss_tl = vec_len(code) emit_i32(code, 0)
+            let ss_lp = vec_len(code)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 111) emit_u8(code, 32)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 196)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 111) emit_u8(code, 104) emit_u8(code, 16)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 205)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 111) emit_u8(code, 112) emit_u8(code, 32)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 214)
+            emit_u8(code, 243) emit_u8(code, 65) emit_u8(code, 15) emit_u8(code, 111) emit_u8(code, 120) emit_u8(code, 48)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 223)
+            emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 192) emit_u8(code, 64)
+            emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 233) emit_u8(code, 8)
+            emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 249) emit_u8(code, 8)
+            emit_u8(code, 125) emit_u8(code, (ss_lp - (vec_len(code) + 1)) & 255)
+            patch_i32(code, ss_tl, vec_len(code) - (ss_tl + 4))
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 193)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 211)
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 212) emit_u8(code, 194)
+            emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 126) emit_u8(code, 192) // movq rax, xmm0
+            emit_u8(code, 102) emit_u8(code, 15) emit_u8(code, 115) emit_u8(code, 216) emit_u8(code, 8)  // psrldq xmm0, 8
+            emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 126) emit_u8(code, 194) // movq rdx, xmm0
+            emit_u8(code, 72) emit_u8(code, 1) emit_u8(code, 208)                                        // add rax, rdx
+            emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 201) // test rcx, rcx
+            emit_u8(code, 126) emit_u8(code, 12)                    // jle +12 (skip 12B tail loop)
+            let ss_t2 = vec_len(code)
+            emit_u8(code, 73) emit_u8(code, 3) emit_u8(code, 0)                     // add rax, [r8] (3B)
+            emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 192) emit_u8(code, 8)// add r8, 8 (4B)
+            emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 201)                 // dec rcx (3B)
+            emit_u8(code, 117) emit_u8(code, (ss_t2 - (vec_len(code) + 1)) & 255)   // jnz short (2B) -> total 12B!
+            ir_store_from(code, &loc, dst, 0)
+        }
+        p = p + 4
+    }
+
+    // Default fallthrough return (for void functions)
+    x86_emit_epilogue(code, callee_mask, frame_sz)
+
+    // Patch all internal CFG branch targets
+    let mut bi = 0
+    while bi < vec_len(&br_patches) {
+        let patch_at = vec_get(&br_patches, bi)
+        let tgt_lbl = vec_get(&br_patches, bi + 1)
+        let tgt_off = vec_get(&lbl_off, tgt_lbl)
+        if tgt_off >= 0 {
+            patch_i32(code, patch_at, tgt_off - (patch_at + 4))
+        }
+        bi = bi + 2
+    }
+}

@@ -1,0 +1,254 @@
+// ============================================================================
+// punk Native Optimizing Compiler — Phase 3: Liveness & Linear Scan RegAlloc
+// Allocates up to 11 x86-64 hardware registers:
+//   Caller-saved (6): %rsi(6), %rdi(7), %r8(8), %r9(9), %r10(10), %r11(11)
+//   Callee-saved (5): %rbx(3), %r13(13), %r14(14), %r15(15), %r12(12, ELF)
+//   Scratch/ABI  (3): %rax(0), %rcx(1), %rdx(2)
+//   loc[v] >= 0  -> physical x86-64 register ID (0..15)
+//   loc[v] <  0  -> stack spill offset [rbp + loc[v]] (-8, -16, ...)
+// ============================================================================
+
+fn ra_touch_vreg(v: i64, pos: i64, lstart: &mut VecI64, lend: &mut VecI64) -> void {
+    if v < 0 || v >= vec_len(lstart) { return }
+    if vec_get(lstart, v) < 0 || pos < vec_get(lstart, v) { vec_set(lstart, v, pos) }
+    if pos > vec_get(lend, v) { vec_set(lend, v, pos) }
+}
+
+fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut VecI64, ra_out: &mut VecI64) -> void {
+    let nv = vec_get(meta, 0)
+    let n = vec_len(ir)
+    let ninst = n / 4
+
+    let mut lstart = vec_filled(nv, -1)
+    let mut lend = vec_filled(nv, -1)
+    let mut calls = vec_new()
+    let mut label_pos = vec_filled(vec_get(meta, 1) + 4, -1)
+    let mut loops = vec_new() // pairs [head_inst, back_inst]
+
+    // 1. Compute raw [lstart, lend], call sites, and natural loop ranges
+    let mut pos = 0
+    while pos < ninst {
+        let p = pos * 4
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+
+        if op == IR_LABEL {
+            if a >= 0 && a < vec_len(&label_pos) { vec_set(&mut label_pos, a, pos) }
+        } else if op == IR_JMP {
+            if a >= 0 && a < vec_len(&label_pos) {
+                let hp = vec_get(&label_pos, a)
+                if hp >= 0 && hp < pos {
+                    vec_push(&mut loops, hp)
+                    vec_push(&mut loops, pos)
+                }
+            }
+        }
+        if op == IR_CALL || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
+            vec_push(&mut calls, pos)
+        }
+        if op != IR_NOP {
+            if ir_has_dst(op) == 1 { ra_touch_vreg(dst, pos, &mut lstart, &mut lend) }
+            if op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+                ra_touch_vreg(dst, pos, &mut lstart, &mut lend)
+            }
+            if op == IR_MOV || op == IR_NEG || op == IR_NOT ||
+               op == IR_ADD_IMM || op == IR_MUL_IMM || op == IR_SHL_IMM || op == IR_SHR_IMM || op == IR_AND_IMM ||
+               op == IR_JZ || op == IR_JNZ || op == IR_JCC_IMM || op == IR_ARG || op == IR_RET ||
+               op == IR_VPTR || op == IR_VLEN {
+                ra_touch_vreg(a, pos, &mut lstart, &mut lend)
+            } else if (op >= IR_ADD && op <= IR_SHR) || (op >= IR_EQ && op <= IR_GE) ||
+                      op == IR_JCC || op == IR_VLOAD || op == IR_VSTORE ||
+                      op == IR_MLOAD || op == IR_MSTORE || op == IR_BCHK ||
+                      op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
+                ra_touch_vreg(a, pos, &mut lstart, &mut lend)
+                ra_touch_vreg(b, pos, &mut lstart, &mut lend)
+            }
+        }
+        pos = pos + 1
+    }
+
+    // 2. Extend live intervals across loop back-edges (iterate twice for nested loops!)
+    let mut lp_pass = 0
+    while lp_pass < 2 {
+        let mut li = 0
+        while li < vec_len(&loops) {
+            let lhead = vec_get(&loops, li)
+            let lback = vec_get(&loops, li + 1)
+            let mut v = 0
+            while v < nv {
+                let s = vec_get(&lstart, v)
+                let e = vec_get(&lend, v)
+                if s >= 0 && s <= lhead && e >= lhead && e < lback {
+                    vec_set(&mut lend, v, lback)
+                }
+                v = v + 1
+            }
+            li = li + 2
+        }
+        lp_pass = lp_pass + 1
+    }
+
+    // 3. Determine which vregs cross any call/SIMD site (cannot use caller-saved regs!)
+    let mut cross = vec_filled(nv, 0)
+    let mut ci = 0
+    while ci < vec_len(&calls) {
+        let cpos = vec_get(&calls, ci)
+        let mut v = 0
+        while v < nv {
+            let s = vec_get(&lstart, v)
+            let e = vec_get(&lend, v)
+            // Strictly live across the call (defined before, used after)
+            if s >= 0 && s < cpos && e > cpos {
+                vec_set(&mut cross, v, 1)
+            }
+            v = v + 1
+        }
+        ci = ci + 1
+    }
+
+    // Compute loop-depth weighted priority for each vreg (for spill eviction)
+    let mut weight = vec_filled(nv, 1)
+    let mut li2 = 0
+    while li2 < vec_len(&loops) {
+        let lh = vec_get(&loops, li2)
+        let lb = vec_get(&loops, li2 + 1)
+        let mut p2 = lh
+        while p2 <= lb {
+            let q = p2 * 4
+            let op = vec_get(ir, q)
+            let d = vec_get(ir, q + 1)
+            let a = vec_get(ir, q + 2)
+            let b = vec_get(ir, q + 3)
+            if op != IR_NOP {
+                if ir_has_dst(op) == 1 && d >= 0 && d < nv { vec_set(&mut weight, d, vec_get(&weight, d) + 8) }
+                if a >= 0 && a < nv && op != IR_CONST && op != IR_LABEL && op != IR_JMP && op != IR_CALL && op != IR_PARAM {
+                    vec_set(&mut weight, a, vec_get(&weight, a) + 8)
+                }
+                if b >= 0 && b < nv && ((op >= IR_ADD && op <= IR_SHR) || (op >= IR_EQ && op <= IR_GE) || op == IR_JCC || op == IR_VLOAD || op == IR_VSTORE || op == IR_MLOAD || op == IR_MSTORE) {
+                    vec_set(&mut weight, b, vec_get(&weight, b) + 8)
+                }
+            }
+            p2 = p2 + 1
+        }
+        li2 = li2 + 2
+    }
+
+    // 4. Sort live vregs by lstart ascending (insertion sort — nv is small per function)
+    let mut order = vec_new()
+    let mut v = 0
+    while v < nv {
+        if vec_get(&lstart, v) >= 0 { vec_push(&mut order, v) }
+        v = v + 1
+    }
+    let m = vec_len(&order)
+    let mut i = 1
+    while i < m {
+        let key = vec_get(&order, i)
+        let ks = vec_get(&lstart, key)
+        let mut j = i - 1
+        while j >= 0 && vec_get(&lstart, vec_get(&order, j)) > ks {
+            vec_set(&mut order, j + 1, vec_get(&order, j))
+            j = j - 1
+        }
+        vec_set(&mut order, j + 1, key)
+        i = i + 1
+    }
+
+    // 5. Linear Scan assignment across 6 caller-saved + 5 callee-saved hardware registers
+    // active_end[r] = end position of interval holding physical reg r (-1 if free)
+    let mut active_end = vec_filled(16, -1)
+    let mut active_vreg = vec_filled(16, -1)
+    let mut caller_pool = vec_new()
+    vec_push(&mut caller_pool, 6)  // %rsi
+    vec_push(&mut caller_pool, 7)  // %rdi
+    vec_push(&mut caller_pool, 8)  // %r8
+    vec_push(&mut caller_pool, 9)  // %r9
+    vec_push(&mut caller_pool, 10) // %r10
+    vec_push(&mut caller_pool, 11) // %r11
+
+    let mut callee_pool = vec_new()
+    vec_push(&mut callee_pool, 3)  // %rbx
+    vec_push(&mut callee_pool, 13) // %r13
+    vec_push(&mut callee_pool, 14) // %r14
+    vec_push(&mut callee_pool, 15) // %r15
+    if allow_r12 == 1 { vec_push(&mut callee_pool, 12) } // %r12
+
+    let mut used_callee_mask = 0
+    let mut spill_off = 0
+
+    let mut oi = 0
+    while oi < m {
+        let vr = vec_get(&order, oi)
+        let s = vec_get(&lstart, vr)
+        let e = vec_get(&lend, vr)
+
+        // Expire finished intervals
+        let mut r = 0
+        while r < 16 {
+            if vec_get(&active_end, r) >= 0 && vec_get(&active_end, r) < s {
+                vec_set(&mut active_end, r, -1)
+                vec_set(&mut active_vreg, r, -1)
+            }
+            r = r + 1
+        }
+
+        let mut picked = -1
+        if vec_get(&cross, vr) == 0 {
+            let mut pi = 0
+            while pi < vec_len(&caller_pool) {
+                let pr = vec_get(&caller_pool, pi)
+                if vec_get(&active_end, pr) < 0 { picked = pr  break }
+                pi = pi + 1
+            }
+        }
+        if picked < 0 {
+            let mut pi = 0
+            while pi < vec_len(&callee_pool) {
+                let pr = vec_get(&callee_pool, pi)
+                if vec_get(&active_end, pr) < 0 { picked = pr  break }
+                pi = pi + 1
+            }
+        }
+
+        if picked >= 0 {
+            vec_set(loc, vr, picked)
+            vec_set(&mut active_end, picked, e)
+            vec_set(&mut active_vreg, picked, vr)
+            if picked == 3 || picked >= 12 {
+                used_callee_mask = used_callee_mask | (1 << picked)
+            }
+        } else {
+            // Textbook spill-weight eviction: if vr is hotter than the coldest active callee-saved vreg, evict it!
+            let my_w = vec_get(&weight, vr)
+            let mut best_r = -1
+            let mut min_w = my_w
+            let mut pi = 0
+            while pi < vec_len(&callee_pool) {
+                let pr = vec_get(&callee_pool, pi)
+                let av = vec_get(&active_vreg, pr)
+                if av >= 0 && vec_get(&weight, av) < min_w {
+                    min_w = vec_get(&weight, av)
+                    best_r = pr
+                }
+                pi = pi + 1
+            }
+            if best_r >= 0 {
+                let victim = vec_get(&active_vreg, best_r)
+                spill_off = spill_off + 8
+                vec_set(loc, victim, 0 - spill_off)
+                vec_set(loc, vr, best_r)
+                vec_set(&mut active_end, best_r, e)
+                vec_set(&mut active_vreg, best_r, vr)
+            } else {
+                spill_off = spill_off + 8
+                vec_set(loc, vr, 0 - spill_off)
+            }
+        }
+        oi = oi + 1
+    }
+
+    vec_push(ra_out, used_callee_mask)
+    vec_push(ra_out, spill_off)
+}
