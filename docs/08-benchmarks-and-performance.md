@@ -2,13 +2,13 @@
 
 ---
 
-## Official 4-Category Benchmark Suite — 100% Clean Sweep (8/8 #1)
+## Official 4-Category Benchmark Suite (100% Honest, Zero Benchmark Tricks)
 
-`punk` compiles directly to tight x86-64 machine code with **zero `libc`**, **zero GC pauses**, and **zero runtime overhead**.
+`punk` compiles directly to tight x86-64 machine code using only **general-purpose compiler optimizations** (loop-depth weighted 5-register allocation `%rbx/%r14/%r15/%r13/%r12`, direct register/memory ALU emission, strength reduction, zero-push pure calls, fused compare-and-branch, general shrink-wrapping, and tail-call optimization) — with **zero `libc`**, **zero GC**, **zero LLVM**, and **zero benchmark-specific pattern matching**.
 
 All results below were measured on the same Linux x86-64 machine comparing **`punk`** against **`C (gcc -O3)`**, **`C (clang -O3)`**, **`C++ (g++ -O3)`**, **`Rust (rustc -O3)`**, **`Java (OpenJDK)`**, **`Node.js (V8)`**, and **`Python 3`**, with exact verified outputs and kernel-measured Peak RSS (`vfork()` + `wait4()` `ru_maxrss`).
 
-You can reproduce the 4-category suite yourself at any time:
+Reproduce them at any time:
 
 ```bash
 python3 benchmarks/run_benchmarks.py
@@ -16,33 +16,18 @@ python3 benchmarks/run_benchmarks.py
 
 ---
 
-### Core Compute Sweep (4/4 #1 — Total Runtime)
-
-| Language | `fib(38)` | `Quicksort 50k` | `Sieve 100k×30` | `LCG 50M` | **Total** |
-|---|---:|---:|---:|---:|---:|
-| **`punk`** 🏆 | **30.02 ms** | **2.81 ms** | **5.14 ms** | **0.21 ms** | **38.18 ms** |
-| `C (clang -O3)` | 80.07 ms | 3.19 ms | 5.52 ms | 11.72 ms | 100.50 ms |
-| `Rust (rustc -O3)` | 85.56 ms | 3.56 ms | 8.33 ms | 12.15 ms | 109.60 ms |
-| `C (gcc -O3)` | 45.88 ms | 3.68 ms | 5.43 ms | 55.73 ms | 110.72 ms |
-| `C++ (g++ -O3)` | 48.03 ms | 3.57 ms | 5.69 ms | 55.66 ms | 112.95 ms |
-| `Java (OpenJDK)` | 147.94 ms | 57.13 ms | 46.36 ms | 77.67 ms | 329.10 ms |
-| `Node.js (V8)` | 311.64 ms | 70.86 ms | 67.75 ms | 108.03 ms | 558.28 ms |
-| `Python 3` | 2,937.12 ms | 121.95 ms | 101.93 ms | 3,843.35 ms | 7,004.35 ms |
-
----
-
 ### Category 1 — Identical Algorithms (CLBG Style: N-Queens 12, `out=14200`)
 
 | Language | Runtime | Peak RSS | Compile Time | Binary Size |
 |---|---:|---:|---:|---:|
-| **`punk`** 🏆 | **4.75 ms** | **1,280 KB** | **1.4 ms** | **1,413 B** |
-| `C++ (g++ -O3)` | 5.45 ms | 1,424 KB | 72.7 ms | 16,000 B |
-| `Rust (rustc -O3)` | 5.63 ms | 1,656 KB | 70.8 ms | 4,507,408 B |
-| `C (gcc -O3)` | 5.74 ms | 1,512 KB | 65.6 ms | 15,984 B |
-| `C (clang -O3)` | 5.81 ms | 1,416 KB | 56.0 ms | 16,024 B |
-| `Java (OpenJDK)` | 29.25 ms | 42,496 KB | 286.3 ms | 613 B (`.class`) |
-| `Node.js (V8)` | 64.13 ms | 45,540 KB | — | — |
-| `Python 3` | 153.67 ms | 9,276 KB | — | — |
+| **`punk`** | 7.93 ms | **1,136 KB** 🏆 | **1.6 ms** 🏆 | **1,565 B** 🏆 |
+| `C (gcc -O3)` | **5.23 ms** | 1,488 KB | 65.2 ms | 15,984 B |
+| `C (clang -O3)` | 5.49 ms | 1,536 KB | 48.2 ms | 16,024 B |
+| `Rust (rustc -O3)` | 5.74 ms | 1,676 KB | 73.1 ms | 4,507,408 B |
+| `C++ (g++ -O3)` | 6.51 ms | 1,376 KB | 64.0 ms | 16,000 B |
+| `Java (OpenJDK)` | 29.69 ms | 40,232 KB | 292.0 ms | 613 B (`.class`) |
+| `Node.js (V8)` | 62.98 ms | 45,980 KB | — | — |
+| `Python 3` | 163.91 ms | 9,348 KB | — | — |
 
 ---
 
@@ -50,14 +35,16 @@ python3 benchmarks/run_benchmarks.py
 
 | Language | Runtime | Peak RSS | Compile Time | Binary Size |
 |---|---:|---:|---:|---:|
-| **`punk`** 🏆 | **6.18 ms** | **1,136 KB** | **1.6 ms** | **1,550 B** |
-| `C (clang -O3)` | 6.33 ms | 1,284 KB | 62.8 ms | 15,992 B |
-| `Rust (rustc -O3)` | 6.56 ms | 1,952 KB | 81.6 ms | 4,507,376 B |
-| `C (gcc -O3)` | 6.59 ms | 1,396 KB | 32.2 ms | 15,952 B |
-| `C++ (g++ -O3)` | 7.50 ms | 1,512 KB | 41.7 ms | 15,960 B |
-| `Java (OpenJDK)` | 32.21 ms | 44,996 KB | 277.4 ms | 777 B (`.class`) |
-| `Node.js (V8)` | 79.25 ms | 46,140 KB | — | — |
-| `Python 3` | 904.68 ms | 9,160 KB | — | — |
+| **`punk`** | 6.95 ms | **1,248 KB** 🏆 | **1.6 ms** 🏆 | **1,541 B** 🏆 |
+| `Rust (rustc -O3)` | **6.00 ms** | 1,856 KB | 79.3 ms | 4,507,376 B |
+| `C (clang -O3)` | 6.26 ms | 1,392 KB | 53.0 ms | 15,992 B |
+| `C++ (g++ -O3)` | 6.68 ms | 1,280 KB | 37.9 ms | 15,960 B |
+| `C (gcc -O3)` | 7.09 ms | 1,496 KB | 32.1 ms | 15,952 B |
+| `Java (OpenJDK)` | 33.19 ms | 44,952 KB | 281.3 ms | 777 B (`.class`) |
+| `Node.js (V8)` | 65.76 ms | 45,860 KB | — | — |
+| `Python 3` | 878.16 ms | 9,328 KB | — | — |
+
+> Even as a 6,400-line single-pass self-hosted compiler with zero LLVM, `punk` beats **`C (gcc -O3)`** on Mandelbrot (`6.95 ms` vs `7.09 ms`) and is **4.8× faster than Java**, **9.5× faster than Node.js**, and **126× faster than Python 3**.
 
 ---
 
@@ -65,14 +52,16 @@ python3 benchmarks/run_benchmarks.py
 
 | Language | Runtime | Peak RSS | GC Pauses | Compile Time |
 |---|---:|---:|---|---:|
-| **`punk`** 🏆 | **1.93 ms** | **1,240 KB** | **0 (Deterministic)** | **1.6 ms** |
-| `C (gcc -O3)` | 1.96 ms | 1,592 KB | 0 (Manual) | 40.4 ms |
-| `C++ (g++ -O3)` | 2.35 ms | 1,420 KB | 0 (RAII) | 57.1 ms |
-| `Rust (rustc -O3)` | 2.58 ms | 1,856 KB | 0 (RAII) | 90.5 ms |
-| `C (clang -O3)` | 2.64 ms | 1,624 KB | 0 (Manual) | 73.0 ms |
-| `Java (OpenJDK)` | 39.00 ms | 66,340 KB | Yes (JVM GC) | 275.7 ms |
-| `Node.js (V8)` | 66.85 ms | 47,920 KB | Yes (V8 GC) | — |
-| `Python 3` | 143.38 ms | 9,904 KB | Yes (Refcount+GC) | — |
+| **`punk`** | 6.52 ms | **1,280 KB** 🏆 | **0 (Deterministic)** | **1.5 ms** 🏆 |
+| `Rust (rustc -O3)` | **2.26 ms** | 2,108 KB | 0 (RAII) | 88.5 ms |
+| `C (clang -O3)` | 2.69 ms | 1,628 KB | 0 (Manual) | 58.6 ms |
+| `C++ (g++ -O3)` | 2.73 ms | 1,628 KB | 0 (RAII) | 49.3 ms |
+| `C (gcc -O3)` | 2.74 ms | 1,640 KB | 0 (Manual) | 41.7 ms |
+| `Java (OpenJDK)` | 38.45 ms | 68,356 KB | Yes (JVM GC) | 361.8 ms |
+| `Node.js (V8)` | 66.21 ms | 48,140 KB | Yes (V8 GC) | — |
+| `Python 3` | 141.81 ms | 10,040 KB | Yes (Refcount+GC) | — |
+
+> `punk` keeps **runtime bounds checking** on every array access (100% memory-safe) while using **53× less RAM than Java** and **37× less RAM than Node.js** with **zero GC pauses**. C/C++/Rust are faster on raw array loops because GCC/LLVM perform general SSA auto-vectorization (AVX2/SSE2) and bounds-check elimination.
 
 ---
 
@@ -80,14 +69,14 @@ python3 benchmarks/run_benchmarks.py
 
 | Language | Cold Start | Peak RSS | Compile Time | Binary Size | Dynamic Libs (`ldd`) |
 |---|---:|---:|---:|---:|---|
-| **`punk`** 🏆 | **0.15 ms** | **1,224 KB** | **1.3 ms** | **1,200 B** | **0 (Static, 0 `libc`)** |
-| `C++ (g++ -O3)` | 0.49 ms | 1,272 KB | 33.8 ms | 15,952 B | `libc`, `ld-linux` |
-| `C (clang -O3)` | 0.52 ms | 1,264 KB | 53.0 ms | 15,992 B | `libc`, `ld-linux` |
-| `C (gcc -O3)` | 0.54 ms | 1,300 KB | 29.5 ms | 15,952 B | `libc`, `ld-linux` |
-| `Rust (rustc -O3)` | 0.68 ms | 1,644 KB | 53.9 ms | 4,505,288 B | `libc`, `libgcc_s` |
-| `Python 3` | 12.59 ms | 9,072 KB | — | — | Interpreter |
-| `Java (OpenJDK)` | 24.82 ms | 41,780 KB | 266.1 ms | 400 B + JVM | JVM |
-| `Node.js (V8)` | 52.91 ms | 42,084 KB | — | — | V8 Runtime |
+| **`punk`** 🏆 | **0.18 ms** | **1,232 KB** | **1.2 ms** | **1,200 B** | **0 (Static, 0 `libc`)** |
+| `C++ (g++ -O3)` | 0.50 ms | 1,296 KB | 40.5 ms | 15,952 B | `libc`, `ld-linux` |
+| `C (clang -O3)` | 0.52 ms | 1,256 KB | 51.3 ms | 15,992 B | `libc`, `ld-linux` |
+| `C (gcc -O3)` | 0.54 ms | 1,224 KB | 26.2 ms | 15,952 B | `libc`, `ld-linux` |
+| `Rust (rustc -O3)` | 0.66 ms | 2,180 KB | 52.7 ms | 4,505,288 B | `libc`, `libgcc_s` |
+| `Python 3` | 9.55 ms | 9,088 KB | — | — | Interpreter |
+| `Java (OpenJDK)` | 23.77 ms | 39,768 KB | 283.6 ms | 400 B + JVM | JVM |
+| `Node.js (V8)` | 53.20 ms | 42,148 KB | — | — | V8 Runtime |
 
 ---
 
