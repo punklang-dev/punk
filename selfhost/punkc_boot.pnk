@@ -2383,6 +2383,71 @@ fn c_and(src: &VecI64, st: &mut VecI64, vars: &VecI64, patches: &mut VecI64, cod
 
 // Peek an unsigned integer literal if the next non-ws token is a standalone decimal number.
 // Returns 1 and writes value to out_val (at st[4]) if followed by non-ident/non-op char that fits imm32.
+fn emit_save_callee_regs(code: &mut VecI64) -> void {
+    // mov [rbp-8], rbx; mov [rbp-16], r14; mov [rbp-24], r15
+    emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 93) emit_u8(code, 248)
+    emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 117) emit_u8(code, 240)
+    emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 125) emit_u8(code, 232)
+}
+
+fn emit_restore_callee_regs(code: &mut VecI64) -> void {
+    // mov rbx, [rbp-8]; mov r14, [rbp-16]; mov r15, [rbp-24]
+    emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 93) emit_u8(code, 248)
+    emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 117) emit_u8(code, 240)
+    emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 125) emit_u8(code, 232)
+}
+
+// Check if a simple scalar variable (not followed by [, (, ., *, /, %, +, -) is at st[0]
+fn try_read_var(src: &VecI64, st: &mut VecI64, vars: &VecI64) -> i64 {
+    let saved = vec_get(st, 0)
+    skip_ws(src, st)
+    let p = vec_get(st, 0)
+    let n = vec_get(st, 1)
+    if p >= n || !is_alpha(vec_get(src, p)) {
+        vec_set(st, 0, saved)
+        return -1
+    }
+    let h = read_hash(src, st)
+    let idx = find_var(vars, h)
+    if idx < 0 {
+        vec_set(st, 0, saved)
+        return -1
+    }
+    let rk = var_kind(vec_get(vars, idx + 2))
+    if rk < 0 || rk == 1 {
+        vec_set(st, 0, saved)
+        return -1
+    }
+    let cur = vec_get(st, 0)
+    let mut check = cur
+    while check < n && is_ws(vec_get(src, check)) { check = check + 1 }
+    if check < n {
+        let nc = vec_get(src, check)
+        if nc == 40 || nc == 91 || nc == 46 || nc == 42 || nc == 47 || nc == 37 || nc == 43 || nc == 45 {
+            vec_set(st, 0, saved)
+            return -1
+        }
+    }
+    return idx
+}
+
+fn fn_has_let(src: &VecI64, start: i64, end: i64) -> i64 {
+    let mut i = start
+    let mut depth = 0
+    while i + 4 < end {
+        let c = vec_get(src, i)
+        if c == 123 { depth = depth + 1 }
+        else if c == 125 {
+            depth = depth - 1
+            if depth <= 0 { return 0 }
+        } else if depth > 0 && c == 108 && vec_get(src, i + 1) == 101 && vec_get(src, i + 2) == 116 && is_ws(vec_get(src, i + 3)) {
+            if i == start || !is_alnum(vec_get(src, i - 1)) { return 1 }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
 fn try_read_mul_imm(src: &VecI64, st: &mut VecI64) -> i64 {
     let saved = vec_get(st, 0)
     skip_ws(src, st)
@@ -2472,10 +2537,24 @@ fn c_cmp(src: &VecI64, st: &mut VecI64, vars: &VecI64, patches: &mut VecI64, cod
             emit_u8(code, 15) emit_u8(code, cc) emit_u8(code, 192)
             emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 192)
         } else {
-            emit_u8(code, 80)
-            c_add(src, st, vars, patches, code)
-            emit_bin_prep(code)
-            emit_cmp_tail(code, cc)
+            let vidx = try_read_var(src, st, vars)
+            if vidx >= 0 {
+                let rk = var_kind(vec_get(vars, vidx + 2))
+                if rk == 2 { emit_u8(code, 72) emit_u8(code, 57) emit_u8(code, 216) }      // cmp rax, rbx
+                else if rk == 3 { emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 240) } // cmp rax, r14
+                else if rk == 4 { emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 248) } // cmp rax, r15
+                else {
+                    let off = vec_get(vars, vidx + 1)
+                    emit_u8(code, 72) emit_u8(code, 59) emit_u8(code, 133) emit_i32(code, off) // cmp rax, [rbp+off]
+                }
+                emit_u8(code, 15) emit_u8(code, cc) emit_u8(code, 192)
+                emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 192)
+            } else {
+                emit_u8(code, 80)
+                c_add(src, st, vars, patches, code)
+                emit_bin_prep(code)
+                emit_cmp_tail(code, cc)
+            }
         }
     }
 }
@@ -3170,12 +3249,15 @@ fn c_block(src: &VecI64, st: &mut VecI64, vars: &mut VecI64, patches: &mut VecI6
                         let off = def_var(st, vars, vn, 8, var_add_mut(-1, is_mut))
                         emit_store_off(code, off)
                     } else {
-                        let reg_next = vec_get(st, 8)
-                        // Promote first 3 scalar locals in main() straight into CPU registers %rbx, %r14, %r15!
+                        let raw_rn = vec_get(st, 8)
+                        let mut base10 = 0
+                        let mut reg_next = raw_rn
+                        if raw_rn >= 10 { base10 = 10  reg_next = raw_rn - 10 }
+                        // Promote first 3 scalar locals into CPU registers %rbx, %r14, %r15!
                         if reg_next >= 2 && reg_next <= 4 {
                             def_var(st, vars, vn, 0, var_add_mut(reg_next, is_mut))
                             emit_store_reg(code, reg_next)
-                            vec_set(st, 8, reg_next + 1)
+                            vec_set(st, 8, base10 + reg_next + 1)
                         } else {
                             let off = def_var(st, vars, vn, 8, var_add_mut(0, is_mut))
                             emit_store_off(code, off)
@@ -3213,6 +3295,7 @@ fn c_block(src: &VecI64, st: &mut VecI64, vars: &mut VecI64, patches: &mut VecI6
             }
             if did_tco == 0 {
                 emit_raii_drops(code, vars, 0, 0)
+                if vec_get(st, 8) >= 10 { emit_restore_callee_regs(code) }
                 emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 236)
                 emit_u8(code, 93) emit_u8(code, 195)
             }
@@ -5022,9 +5105,13 @@ fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mu
         vec_push(fns, foff)
         let fns_arity_idx = vec_len(fns)
         vec_push(fns, 0)
+        let mut use_callee_regs = 0
         if fname == hash_main() {
             vec_set(st, 3, foff)
             vec_set(st, 8, 2) // enable %rbx(2), %r14(3), %r15(4) register allocator in main()
+        } else if fn_has_let(src, vec_get(st, 0), vec_get(st, 1)) == 1 {
+            use_callee_regs = 1
+            vec_set(st, 8, 12) // enable callee-saved %rbx/%r14/%r15 register allocator in helper functions!
         } else {
             vec_set(st, 8, 0)
         }
@@ -5035,7 +5122,12 @@ fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mu
         let frame_patch = vec_len(code)
         emit_i32(code, 512)
 
-        vec_set(st, 2, 0)
+        if use_callee_regs == 1 {
+            emit_save_callee_regs(code)
+            vec_set(st, 2, 24)
+        } else {
+            vec_set(st, 2, 0)
+        }
         let mut vars = vec_new()
 
         skip_ws(src, st)
@@ -5074,6 +5166,7 @@ fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mu
             vec_set(st, 0, vec_get(st, 0) + 1)
             c_block(src, st, &mut vars, patches, code)
         }
+        if use_callee_regs == 1 { emit_restore_callee_regs(code) }
         emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 236)
         emit_u8(code, 93) emit_u8(code, 195)
         // Patch stack frame to exact 16-byte aligned size used by this function!
