@@ -2383,6 +2383,30 @@ fn c_and(src: &VecI64, st: &mut VecI64, vars: &VecI64, patches: &mut VecI64, cod
 
 // Peek an unsigned integer literal if the next non-ws token is a standalone decimal number.
 // Returns 1 and writes value to out_val (at st[4]) if followed by non-ident/non-op char that fits imm32.
+fn try_read_mul_imm(src: &VecI64, st: &mut VecI64) -> i64 {
+    let saved = vec_get(st, 0)
+    skip_ws(src, st)
+    let p = vec_get(st, 0)
+    let n = vec_get(st, 1)
+    if p >= n || !is_digit(vec_get(src, p)) {
+        vec_set(st, 0, saved)
+        return 0
+    }
+    let mut val = 0
+    let mut cur = p
+    while cur < n && is_digit(vec_get(src, cur)) {
+        val = val * 10 + (vec_get(src, cur) - 48)
+        cur = cur + 1
+    }
+    if val >= 0 && val <= 2147483647 {
+        vec_set(st, 0, cur)
+        vec_set(st, 4, val)
+        return 1
+    }
+    vec_set(st, 0, saved)
+    return 0
+}
+
 fn try_read_imm(src: &VecI64, st: &mut VecI64) -> i64 {
     let saved = vec_get(st, 0)
     skip_ws(src, st)
@@ -2577,7 +2601,7 @@ fn c_mul(src: &VecI64, st: &mut VecI64, vars: &VecI64, patches: &mut VecI64, cod
         let ch = vec_get(src, p)
         if ch == 42 {
             vec_set(st, 0, p + 1)
-            if try_read_imm(src, st) == 1 {
+            if try_read_mul_imm(src, st) == 1 {
                 let imm = vec_get(st, 4)
                 if imm == 0 {
                     emit_u8(code, 72) emit_u8(code, 49) emit_u8(code, 192) // xor rax, rax
@@ -3611,24 +3635,53 @@ fn c_block(src: &VecI64, st: &mut VecI64, vars: &mut VecI64, patches: &mut VecI6
                        vec_get(src, p) == 38 || vec_get(src, p) == 124 || vec_get(src, p) == 94) {
                 let cop = vec_get(src, p)
                 vec_set(st, 0, p + 2)
-                c_or(src, st, vars, patches, code)
                 let idx = find_var(vars, kw)
-                if idx >= 0 {
+                if idx >= 0 && (cop == 43 || cop == 45) && try_read_imm(src, st) == 1 {
                     if var_is_mut(vec_get(vars, idx + 2)) == 0 {
                         println("error[E023]: asignacion compuesta a variable inmutable (hash={})", kw)
                         vec_set(st, 7, 1)
                     }
-                    emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 193) // mov rcx, rax (rhs)
-                    emit_var_load(code, vars, idx)                         // mov rax, lhs
-                    if cop == 43 { emit_u8(code, 72) emit_u8(code, 1) emit_u8(code, 200) }
-                    else if cop == 45 { emit_u8(code, 72) emit_u8(code, 41) emit_u8(code, 200) }
-                    else if cop == 42 { emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 175) emit_u8(code, 193) }
-                    else if cop == 47 { emit_u8(code, 72) emit_u8(code, 153) emit_u8(code, 72) emit_u8(code, 247) emit_u8(code, 249) }
-                    else if cop == 37 { emit_u8(code, 72) emit_u8(code, 153) emit_u8(code, 72) emit_u8(code, 247) emit_u8(code, 249) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 208) }
-                    else if cop == 38 { emit_u8(code, 72) emit_u8(code, 33) emit_u8(code, 200) }
-                    else if cop == 124 { emit_u8(code, 72) emit_u8(code, 9) emit_u8(code, 200) }
-                    else if cop == 94 { emit_u8(code, 72) emit_u8(code, 49) emit_u8(code, 200) }
-                    emit_var_store(code, vars, idx)
+                    let imm = vec_get(st, 4)
+                    let rkind = var_kind(vec_get(vars, idx + 2))
+                    if rkind >= 2 && imm >= 0 && imm <= 127 {
+                        // Single-instruction direct register += / -= imm8!
+                        let mut rex = 72
+                        let mut modrm = 195 // add rbx
+                        if cop == 45 { modrm = 235 } // sub rbx
+                        if rkind == 3 { rex = 73  modrm = 198  if cop == 45 { modrm = 238 } } // r14
+                        if rkind == 4 { rex = 73  modrm = 199  if cop == 45 { modrm = 239 } } // r15
+                        emit_u8(code, rex) emit_u8(code, 131) emit_u8(code, modrm) emit_u8(code, imm)
+                    } else if rkind == 0 && imm >= 0 && imm <= 127 {
+                        // Single-instruction direct stack [rbp+off] += / -= imm8!
+                        let off = vec_get(vars, idx + 1)
+                        let mut modrm = 133 // add [rbp+disp32], imm8
+                        if cop == 45 { modrm = 173 } // sub [rbp+disp32], imm8
+                        emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, modrm) emit_i32(code, off) emit_u8(code, imm)
+                    } else {
+                        emit_var_load(code, vars, idx)
+                        if cop == 43 { emit_u8(code, 72) emit_u8(code, 5) emit_i32(code, imm) }
+                        else { emit_u8(code, 72) emit_u8(code, 45) emit_i32(code, imm) }
+                        emit_var_store(code, vars, idx)
+                    }
+                } else {
+                    c_or(src, st, vars, patches, code)
+                    if idx >= 0 {
+                        if var_is_mut(vec_get(vars, idx + 2)) == 0 {
+                            println("error[E023]: asignacion compuesta a variable inmutable (hash={})", kw)
+                            vec_set(st, 7, 1)
+                        }
+                        emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 193) // mov rcx, rax (rhs)
+                        emit_var_load(code, vars, idx)                         // mov rax, lhs
+                        if cop == 43 { emit_u8(code, 72) emit_u8(code, 1) emit_u8(code, 200) }
+                        else if cop == 45 { emit_u8(code, 72) emit_u8(code, 41) emit_u8(code, 200) }
+                        else if cop == 42 { emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 175) emit_u8(code, 193) }
+                        else if cop == 47 { emit_u8(code, 72) emit_u8(code, 153) emit_u8(code, 72) emit_u8(code, 247) emit_u8(code, 249) }
+                        else if cop == 37 { emit_u8(code, 72) emit_u8(code, 153) emit_u8(code, 72) emit_u8(code, 247) emit_u8(code, 249) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 208) }
+                        else if cop == 38 { emit_u8(code, 72) emit_u8(code, 33) emit_u8(code, 200) }
+                        else if cop == 124 { emit_u8(code, 72) emit_u8(code, 9) emit_u8(code, 200) }
+                        else if cop == 94 { emit_u8(code, 72) emit_u8(code, 49) emit_u8(code, 200) }
+                        emit_var_store(code, vars, idx)
+                    }
                 }
             } else {
                 vec_set(st, 0, saved)
