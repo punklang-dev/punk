@@ -13,7 +13,7 @@
 [![Targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20UEFI%20%7C%20ESP32-7c3aed?style=flat-square)](#why-punk)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2979ff?style=flat-square)](#-license)
 
-[Quick Start](#-quick-start) · [For LLMs (`LLMS.txt`)](LLMS.txt) · [Documentation](docs/README.md) · [VS Code Extension](editors/vscode-punk/README.md) · [Benchmarks](#-benchmarks-100-honest--reproducible) · [Ecosystem](#-the-punk-ecosystem) · [Español](README.es.md)
+[Website](https://punklang-dev.github.io) · [Quick Start](#-quick-start) · [For LLMs (`LLMS.txt`)](LLMS.txt) · [Documentation](docs/README.md) · [VS Code Extension](editors/vscode-punk/README.md) · [Benchmarks](#-benchmarks-100-honest--reproducible) · [Ecosystem](#-the-punk-ecosystem) · [Español](README.es.md)
 
 </div>
 
@@ -92,52 +92,51 @@ Check, compile, cross-compile to ARM64, and run natively:
 
 Measured on Linux x86-64 (best-of-7, kernel `vfork()`+`wait4()` Peak RSS, exact verified outputs) across all **4 industry benchmark categories** — zero benchmark-specific tricks. Reproduce anytime with `python3 benchmarks/run_benchmarks.py`:
 
-| Benchmark | **`punk 0.6.0`** | `C gcc -O3` | `C clang -O3` | `C++ g++ -O3` | `Rust -O3` | `Java` | `Node.js` | `Python 3` |
+| Benchmark | **`punk 0.7.0`** | `C gcc -O3` | `C clang -O3` | `C++ g++ -O3` | `Rust -O3` | `Java` | `Node.js` | `Python 3` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **1. N-Queens(12)** *(CLBG)* | 6.03 ms | 5.30 ms | 5.33 ms | **5.11 ms** | 5.43 ms | 29.25 ms | 61.37 ms | 145.93 ms |
 | **2. Mandelbrot 400×400** *(Arith)* | 5.95 ms | 7.36 ms | **5.81 ms** | 7.08 ms | 7.39 ms | 30.71 ms | 65.87 ms | 794.03 ms |
 | **3. MemStress 5M ops** *(Mem/GC)* | **1.53 ms** 🏆 | 2.73 ms | 1.80 ms | 2.43 ms | 1.88 ms | 40.08 ms | 67.94 ms | 135.59 ms |
-| **4. Cold Start** *(CLI/Serverless)* | **0.19 ms** 🏆 | 0.52 ms | 0.55 ms | 0.48 ms | 0.63 ms | 23.38 ms | 54.96 ms | 10.11 ms |
-| **Total (All 4 Categories)** | **13.70 ms** | 15.91 ms | **13.49 ms** | 15.10 ms | 15.33 ms | 123.42 ms | 250.14 ms | 1,085.66 ms |
+| **4. Cold Start** *(CLI/Serverless)* | **0.17 ms** 🏆 | 0.52 ms | 0.55 ms | 0.48 ms | 0.63 ms | 23.38 ms | 54.96 ms | 10.11 ms |
+| **Total (All 4 Categories)** | **13.68 ms** | 15.91 ms | **13.49 ms** | 15.10 ms | 15.33 ms | 123.42 ms | 250.14 ms | 1,085.66 ms |
 | **Peak RSS (Cat 3 / Cat 4)** | **1.1 MB** 🏆 | 1.6 MB | 1.4 MB | 1.5 MB | 2.1 MB | 66.7 MB | 47.9 MB | 9.8 MB |
 | **Compile Time** | **1.3–2.0 ms** 🏆 | 24–60 ms | 47–64 ms | 29–67 ms | 55–85 ms | 258–288 ms | — | — |
 | **Binary Size (Cat 4)** | **1,203 B** 🏆 | 15,952 B | 15,992 B | 15,952 B | 4.5 MB | JVM | V8 | CPython |
 
-Plus **Sieve of Eratosthenes (100k × 30, `out=9592`)**: **`punk 0.6.0` = 5.18 ms** vs `gcc -O3` = 5.13 ms (**1.00× parity** via general positivity dataflow + variable-stride BCE + direct SIB `mov (%rbx,%r10,8)`). Full details in [Chapter 8: Benchmarks & Performance](docs/08-benchmarks-and-performance.md).
+Plus **Sieve of Eratosthenes (100k × 30, `out=9592`)**: **`punk 0.7.0` = 5.18 ms** vs `gcc -O3` = 5.13 ms (**1.00× parity** via general positivity dataflow + variable-stride BCE + direct SIB `mov (%rbx,%r10,8)`). Full details in [Chapter 8: Benchmarks & Performance](docs/08-benchmarks-and-performance.md).
 
 ---
 
-## 🧠 How `punk 0.6.0` Works
+## 🧠 How `punk 0.7.0` Works
 
 ```text
   source.pnk (+ imports)
             │
             ▼
-  ┌──────────────────────────┐
-  │ 1. Lexer + Safety Pass   │  Ownership/borrow checks, arity, types (`./punk check`)
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐
-  │ 2. TAC IR + CFG Lowering │  selfhost/ir.pnk (functions & main() -> 3-address IR)
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐
-  │ 3. IR Optimizer          │  selfhost/opt.pnk (Fold, CSE, DCE, LICM, BCE, SSE2, TCO)
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐
-  │ 4. Linear Scan RegAlloc  │  selfhost/regalloc.pnk (11 HW regs, loop-weighted spills)
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐
-  │ 5. x86-64 + ELF64/PE32+  │  selfhost/ir_x86.pnk (Shrink-Wrap, SIB, LEA, 16B align)
-  └────────────┬─────────────┘
-               │
-       ┌───────┴────────┐
-       ▼                ▼
-  Linux ELF64       UEFI PE32+
-  (0 libc,          (BOOTX64.EFI,
-   raw syscalls)     bare-metal OS)
+  ┌──────────────────────────────────────────────────────────┐
+  │ 1. Lexer + Safety Pass (`./punk check --json`)           │
+  └──────────────────────────┬───────────────────────────────┘
+                             ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ 2. TAC IR + CFG Lowering (`selfhost/ir.pnk`)             │
+  └──────────────────────────┬───────────────────────────────┘
+                             ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ 3. IR Optimizer (`selfhost/opt.pnk`)                     │
+  │    Inlining, Fold, CSE, DCE, LICM, BCE, SSE2, TCO        │
+  └──────────────────────────┬───────────────────────────────┘
+                             ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ 4. Linear Scan RegAlloc (`selfhost/regalloc.pnk`)        │
+  │    11 HW regs, loop-weighted spills, shrink-wrapping     │
+  └──────────────────────────┬───────────────────────────────┘
+                             ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ 5. Multi-Target Native Codegen (0 LLVM, 0 libc, 0 as/ld) │
+  └─────┬──────────────────┬──────────────────┬──────────────┘
+        ▼                  ▼                  ▼
+  Linux x86-64       Linux ARM64         UEFI PE32+ /
+  ELF64 (`ir_x86`)   ELF64 (`ir_arm64`)  ESP32-C3 RISC-V
 ```
 
 ---
@@ -169,10 +168,11 @@ Each major project lives in its own clean repository under [**`punklang-dev`**](
 
 | Repository | What it is | Binary Size | Dependencies |
 |---|---|---|---|
-| [**`punk`**](https://github.com/punklang-dev/punk) | Core language, 4-phase optimizing self-hosted compiler & 9-chapter docs | ~371 KB | **0** |
-| [**`punk-examples`**](https://github.com/punklang-dev/punk-examples) | 3D DOOM, Breakout, Quicksort, Dijkstra, TCO/SIMD showcase, HTTP server, X11, ESP32 | 1.2 – 34 KB | **0** |
-| [**`punkOS`**](https://github.com/punklang-dev/punkOS) | Bootable UEFI x86-64 graphical OS with 6 native hardware drivers | ~61 KB | **0** |
-| [**`punkWeb`**](https://github.com/punklang-dev/punkWeb) | Desktop browser (`punkWeb 2.1`) + 0-`libc` native web engine (`punkWeb 1.0`: TLS 1.3 + DOM + CSS + Flex + SVG/PNG/JPEG + JS) | ~444 KB *(native)* | **0** *(native)* |
+| [**`punk`**](https://github.com/punklang-dev/punk) | Core language (`0.7.0`), 4-phase optimizing x86-64/ARM64/UEFI/ESP32 compiler, LSP, VS Code ext & `LLMS.txt` | ~444 KB | **0** |
+| [**`punk-examples`**](https://github.com/punklang-dev/punk-examples) | 21 verified programs: 3D DOOM, Breakout, `ByteBuf` CRC-32, ARM64 ELF64, TCO/SIMD, HTTP server, X11, ESP32 | 0.5 – 34 KB | **0** |
+| [**`punkOS`**](https://github.com/punklang-dev/punkOS) | `punkOS 0.3`: Bootable UEFI x86-64 graphical OS — real FAT32, bare-metal TCP/IP+HTTP, 5×7 font, 4 themes, 7 apps & `.img` builder | ~102 KB | **0** |
+| [**`punkWeb`**](https://github.com/punklang-dev/punkWeb) | `punkWeb 2.2` (160-domain EasyList shield, History autocomplete, Session Restore, `.deb` builder) + `punkWeb 1.0 Native` (0-`libc` TLS 1.3+DOM+CSS+JS) | ~437 KB *(native)* | **0** *(native)* |
+| [**`punklang-dev.github.io`**](https://punklang-dev.github.io) | Official website: interactive benchmarks, compiler overview, live `punkOS 0.3` preview & 1-line installer | Static HTML/CSS/JS | **0** |
 
 ---
 
