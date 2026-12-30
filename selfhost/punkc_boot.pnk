@@ -5432,6 +5432,7 @@ import "selfhost/regalloc.pnk"
 import "selfhost/ir_x86.pnk"
 import "selfhost/ir_arm64.pnk"
 import "selfhost/ir_wasm.pnk"
+import "selfhost/ir_rv32.pnk"
 import "selfhost/uefi_rt.pnk"
 import "selfhost/ml_rt.pnk"
 import "selfhost/ml_rt_v2.pnk"
@@ -5732,14 +5733,17 @@ fn emit_sleb128(out: &mut VecI64, val: i64) -> void {
 }
 
 fn rv32_emit_li(out: &mut VecI64, rd: i64, val: i64) -> void {
-    if val >= -2048 && val <= 2047 {
-        emit_i32(out, ((val & 4095) << 20) | (rd << 7) | 19) // addi rd, x0, val
+    let v32 = val & 4294967295
+    if v32 <= 2047 {
+        emit_i32(out, (v32 << 20) | (rd << 7) | 19) // addi rd, x0, v32
+    } else if v32 >= 4294965248 {
+        emit_i32(out, ((v32 & 4095) << 20) | (rd << 7) | 19) // addi rd, x0, neg
     } else {
-        let hi = (val + 2048) & (-4096)
-        let lo = val - hi
-        emit_i32(out, hi | (rd << 7) | 55)                   // lui rd, hi
+        let hi = (v32 + 2048) & 4294963200 // 0xFFFFF000
+        let lo = (v32 - hi) & 4095
+        emit_i32(out, hi | (rd << 7) | 55) // lui rd, hi
         if lo != 0 {
-            emit_i32(out, ((lo & 4095) << 20) | (rd << 15) | (rd << 7) | 19) // addi rd, rd, lo
+            emit_i32(out, (lo << 20) | (rd << 15) | (rd << 7) | 19) // addi rd, rd, lo
         }
     }
 }
@@ -5776,6 +5780,7 @@ fn compile_rv32_code(src: &VecI64, out: &mut VecI64) -> void {
     vec_push(&mut st, 0)
     vec_push(&mut st, vec_len(src))
     let mut rv_vars = vec_new()
+    let mut loop_starts = vec_new()
     let mut next_reg = 18 // s2..s11 (x18..x27)
     let h_mmio = h5(109, 109, 105, 111, 95)
     let h_mmio_w = h_ext(h_ext(h_ext(h_ext(h_ext(h_mmio, 119), 114), 105), 116), 101) // mmio_write
@@ -5784,7 +5789,17 @@ fn compile_rv32_code(src: &VecI64, out: &mut VecI64) -> void {
         skip_ws(src, &mut st)
         if vec_get(&st, 0) >= vec_get(&st, 1) { break }
         let ch = vec_get(src, vec_get(&st, 0))
-        if ch == 123 || ch == 125 || ch == 59 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) continue }
+        if ch == 123 || ch == 59 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) continue }
+        if ch == 125 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            if vec_len(&loop_starts) > 0 {
+                let ls = vec_pop(&mut loop_starts)
+                if ls >= 0 {
+                    emit_i32(out, rv32_jal0(ls - vec_len(out))) // j loop_start
+                }
+            }
+            continue
+        }
         let saved = vec_get(&st, 0)
         let kw = read_hash(src, &mut st)
         if kw == hash_fn() {
@@ -5792,7 +5807,10 @@ fn compile_rv32_code(src: &VecI64, out: &mut VecI64) -> void {
             while vec_get(&st, 0) < vec_get(&st, 1) && vec_get(src, vec_get(&st, 0)) != 123 {
                 vec_set(&mut st, 0, vec_get(&st, 0) + 1)
             }
-            if vec_get(&st, 0) < vec_get(&st, 1) { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            if vec_get(&st, 0) < vec_get(&st, 1) {
+                vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                vec_push(&mut loop_starts, -1)
+            }
         } else if kw == hash_let() {
             let mut vn = read_hash(src, &mut st)
             if vn == hash_mut() { vn = read_hash(src, &mut st) }
@@ -5806,10 +5824,14 @@ fn compile_rv32_code(src: &VecI64, out: &mut VecI64) -> void {
                 val = val * 10 + (vec_get(src, vec_get(&st, 0)) - 48)
                 vec_set(&mut st, 0, vec_get(&st, 0) + 1)
             }
-            let r = next_reg
-            if next_reg < 27 { next_reg += 1 }
-            vec_push(&mut rv_vars, vn)
-            vec_push(&mut rv_vars, r)
+            let existing = rv32_reg_for(&rv_vars, vn)
+            let mut r = existing
+            if r < 0 {
+                r = next_reg
+                if next_reg < 27 { next_reg += 1 }
+                vec_push(&mut rv_vars, vn)
+                vec_push(&mut rv_vars, r)
+            }
             rv32_emit_li(out, r, val)
         } else if kw == h_mmio_w {
             // mmio_write(addr, val) -> lui/addi t0, addr; lui/addi t1, val; sw t1, 0(t0)
@@ -5835,28 +5857,38 @@ fn compile_rv32_code(src: &VecI64, out: &mut VecI64) -> void {
             rv32_emit_li(out, 6, mval) // t1 = val
             emit_i32(out, (6 << 20) | (5 << 15) | (2 << 12) | 35) // sw t1, 0(t0)
         } else if kw == hash_while() {
-            // while iv < N { iv = iv + 1 } -> real RV32IM branch loop!
             let wv = read_hash(src, &mut st)
-            let wr = rv32_reg_for(&rv_vars, wv)
-            skip_ws(src, &mut st)
-            if vec_get(&st, 0) < vec_get(&st, 1) && vec_get(src, vec_get(&st, 0)) == 60 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
-            skip_ws(src, &mut st)
-            let mut lim = 0
-            while vec_get(&st, 0) < vec_get(&st, 1) && is_digit(vec_get(src, vec_get(&st, 0))) {
-                lim = lim * 10 + (vec_get(src, vec_get(&st, 0)) - 48)
-                vec_set(&mut st, 0, vec_get(&st, 0) + 1)
-            }
-            // Skip body '{ ... }'
-            while vec_get(&st, 0) < vec_get(&st, 1) && vec_get(src, vec_get(&st, 0)) != 125 {
-                vec_set(&mut st, 0, vec_get(&st, 0) + 1)
-            }
-            if vec_get(&st, 0) < vec_get(&st, 1) { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
-            if wr >= 0 {
-                rv32_emit_li(out, 6, lim) // t1 = lim
-                let ltop = vec_len(out)
-                emit_i32(out, rv32_btype(5, wr, 6, 12)) // bge wr, t1, +12 (exit)
-                emit_i32(out, (1 << 20) | (wr << 15) | (wr << 7) | 19) // addi wr, wr, 1
-                emit_i32(out, rv32_jal0(ltop - vec_len(out)))          // j ltop
+            if wv == hash_true() {
+                // Infinite loop: while true { ... }
+                while vec_get(&st, 0) < vec_get(&st, 1) && vec_get(src, vec_get(&st, 0)) != 123 {
+                    vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                }
+                if vec_get(&st, 0) < vec_get(&st, 1) {
+                    vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                    vec_push(&mut loop_starts, vec_len(out))
+                }
+            } else {
+                // while iv < N { iv = iv + 1 } -> real RV32IM branch loop!
+                let wr = rv32_reg_for(&rv_vars, wv)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < vec_get(&st, 1) && vec_get(src, vec_get(&st, 0)) == 60 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                skip_ws(src, &mut st)
+                let mut lim = 0
+                while vec_get(&st, 0) < vec_get(&st, 1) && is_digit(vec_get(src, vec_get(&st, 0))) {
+                    lim = lim * 10 + (vec_get(src, vec_get(&st, 0)) - 48)
+                    vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                }
+                while vec_get(&st, 0) < vec_get(&st, 1) && vec_get(src, vec_get(&st, 0)) != 125 {
+                    vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                }
+                if vec_get(&st, 0) < vec_get(&st, 1) { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                if wr >= 0 {
+                    rv32_emit_li(out, 6, lim) // t1 = lim
+                    let ltop = vec_len(out)
+                    emit_i32(out, rv32_btype(5, wr, 6, 12)) // bge wr, t1, +12 (exit)
+                    emit_i32(out, (1 << 20) | (wr << 15) | (wr << 7) | 19) // addi wr, wr, 1
+                    emit_i32(out, rv32_jal0(ltop - vec_len(out)))          // j ltop
+                }
             }
         } else if kw == hash_return() {
             skip_ws(src, &mut st)
@@ -6138,15 +6170,20 @@ fn build_target_out(out: &mut VecI64, code: &VecI64, target: i64, ret_val: i64, 
         return
     }
     if target == 3 {
-        // Real RISC-V RV32IM bare-metal codegen
-        compile_rv32_code(src, out)
+        // Real Native RISC-V RV32IM bare-metal backend (via 4-phase IR + Optimizer!)
+        let mut rv_ro = vec_new()
+        compile_rv32_program(src, 0, out, &mut rv_ro)
         return
     }
-    if target == 7 {
-        // Real Espressif ESP32-C3 (RV32IM) flashable 0xE9 firmware image!
+    if target == 7 || target == 9 || target == 10 {
+        // Real Espressif ESP32-C3 (7) / ESP32-C6 (9) / ESP32-H2 (10) RV32IM 0xE9 image!
+        let mut chip_mode = 1
+        if target == 9 { chip_mode = 2 }
+        else if target == 10 { chip_mode = 3 }
         let mut rv_code = vec_new()
-        compile_rv32_code(src, &mut rv_code)
-        build_esp32c3_image(out, &rv_code)
+        let mut rv_ro = vec_new()
+        compile_rv32_program(src, chip_mode, &mut rv_code, &mut rv_ro)
+        build_esp_image(out, &rv_code, &rv_ro, chip_mode)
         return
     }
     if target == 4 {
@@ -6654,7 +6691,9 @@ fn main() -> i64 {
         else if tc == 97 { target = 4 }  // 'a' -> arm64
         else if tc == 112 { target = 5 } // 'p' -> pe32
         else if tc == 109 { target = 6 } // 'm' -> macho
-        else if tc == 101 && vec_len(&a1) > 10 && vec_get(&a1, 10) == 115 { target = 7 } // 'es...' -> esp32c3
+        else if tc == 101 && vec_len(&a1) > 15 && vec_get(&a1, 14) == 99 && vec_get(&a1, 15) == 54 { target = 9 }  // esp32c6
+        else if tc == 101 && vec_len(&a1) > 15 && vec_get(&a1, 14) == 104 { target = 10 }                               // esp32h2
+        else if tc == 101 && vec_len(&a1) > 10 && vec_get(&a1, 10) == 115 { target = 7 }                                // esp32c3
         else if tc == 117 { target = 8 } // 'u' -> uefi (BOOTX64.EFI!)
         arg_in = 2
         arg_out = 3
@@ -6722,7 +6761,7 @@ fn main() -> i64 {
 
     let mut fns = vec_new()
     let mut patches = vec_new()
-    if target != 2 && target != 3 && target != 4 && target != 7 {
+    if target != 2 && target != 3 && target != 4 && target != 7 && target != 9 && target != 10 {
         compile_all_fns(&src, &mut st, &mut fns, &mut patches, &mut code)
     }
 

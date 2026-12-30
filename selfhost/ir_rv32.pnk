@@ -1,0 +1,804 @@
+// ============================================================================
+// punk Native Optimizing Compiler — Phase 4D: RISC-V RV32IM Optimizing Backend
+// Compiles full multi-function optimized punk IR (ir.pnk + opt.pnk) directly
+// into native 32-bit RISC-V RV32IM machine code + valid Espressif 0xE9 images!
+//
+// Supported targets (0 C, 0 ESP-IDF, 0 FreeRTOS, 0 libc, 0 LLVM):
+//   - esp32c3 (chip_id=5,  IRAM 0x40380000, DRAM 0x3FC80000, SP 0x3FCDF000)
+//   - esp32c6 (chip_id=13, SRAM 0x40800000, SP 0x40870000)
+//   - esp32h2 (chip_id=16, SRAM 0x40800000, SP 0x40840000)
+//   - rv32    (raw flat RV32IM bare-metal binary)
+//
+// Built-in MCU intrinsics:
+//   mmio_write(addr, val)   mmio_read(addr)     delay(cycles)
+//   usb_putc(ch)            usb_flush()         usb_puts("text")
+//   usb_print_i64(val)
+// ============================================================================
+
+const RV_H_MMIO_W    = 75206992   // mmio_write
+const RV_H_MMIO_R    = 103613304  // mmio_read
+const RV_H_USB_PUTC  = 901162435  // usb_putc
+const RV_H_USB_FLUSH = 87065512   // usb_flush
+const RV_H_USB_PI64  = 443508451  // usb_print_i64
+const RV_H_USB_PUTS  = 901162451  // usb_puts
+const RV_H_DELAY     = 530234779  // delay
+
+const RV_USB_EP1     = 1610887168 // 0x60043000 (ESP32-C3/C6/H2 USB_SERIAL_JTAG_EP1_REG)
+const RV_USB_CONF    = 1610887172 // 0x60043004 (EP1_CONF_REG, bit 0 = WR_DONE)
+
+// --- LOW-LEVEL RV32IM INSTRUCTION ENCODERS ----------------------------------
+
+fn rv_r(f7: i64, rs2: i64, rs1: i64, f3: i64, rd: i64, op: i64) -> i64 {
+    return ((f7 & 127) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) | (op & 127)
+}
+
+fn rv_i(imm: i64, rs1: i64, f3: i64, rd: i64, op: i64) -> i64 {
+    return ((imm & 4095) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) | (op & 127)
+}
+
+fn rv_s(imm: i64, rs2: i64, rs1: i64, f3: i64) -> i64 {
+    let i11_5 = (imm >> 5) & 127
+    let i4_0 = imm & 31
+    return (i11_5 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | (i4_0 << 7) | 35
+}
+
+fn rv_b(f3: i64, rs1: i64, rs2: i64, off: i64) -> i64 {
+    let b12 = (off >> 12) & 1
+    let b11 = (off >> 11) & 1
+    let b10_5 = (off >> 5) & 63
+    let b4_1 = (off >> 1) & 15
+    return (b12 << 31) | (b10_5 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | (b4_1 << 8) | (b11 << 7) | 99
+}
+
+fn rv_j(rd: i64, off: i64) -> i64 {
+    let j20 = (off >> 20) & 1
+    let j10_1 = (off >> 1) & 1023
+    let j11 = (off >> 11) & 1
+    let j19_12 = (off >> 12) & 255
+    return (j20 << 31) | (j10_1 << 21) | (j11 << 20) | (j19_12 << 12) | ((rd & 31) << 7) | 111
+}
+
+fn rv_li(out: &mut VecI64, rd: i64, val: i64) -> void {
+    let v32 = val & 4294967295
+    if v32 <= 2047 || v32 >= 4294965248 {
+        emit_i32(out, rv_i(v32, 0, 0, rd, 19)) // addi rd, x0, v32
+    } else {
+        let hi = (v32 + 2048) & 4294963200
+        let lo = (v32 - hi) & 4095
+        emit_i32(out, hi | (rd << 7) | 55) // lui rd, hi
+        if lo != 0 {
+            emit_i32(out, rv_i(lo, rd, 0, rd, 19)) // addi rd, rd, lo
+        }
+    }
+}
+
+fn rv_mv(out: &mut VecI64, rd: i64, rs: i64) -> void {
+    if rd != rs { emit_i32(out, rv_i(0, rs, 0, rd, 19)) }
+}
+
+// Frame slots: s0 (x8) = frame pointer; vreg `v` lives at [s0, -(v+3)*4]
+fn rv_load_v(out: &mut VecI64, v: i64, rd: i64) -> void {
+    let off = 0 - ((v + 3) * 4)
+    if off >= -2048 && off <= 2047 {
+        emit_i32(out, rv_i(off, 8, 2, rd, 3)) // lw rd, off(s0)
+    } else {
+        rv_li(out, 7, off)
+        emit_i32(out, rv_r(0, 8, 7, 0, 7, 51)) // add t2, t2, s0
+        emit_i32(out, rv_i(0, 7, 2, rd, 3))   // lw rd, 0(t2)
+    }
+}
+
+fn rv_store_v(out: &mut VecI64, v: i64, rs: i64) -> void {
+    let off = 0 - ((v + 3) * 4)
+    if off >= -2048 && off <= 2047 {
+        emit_i32(out, rv_s(off, rs, 8, 2)) // sw rs, off(s0)
+    } else {
+        rv_li(out, 7, off)
+        emit_i32(out, rv_r(0, 8, 7, 0, 7, 51))
+        emit_i32(out, rv_s(0, rs, 7, 2))
+    }
+}
+
+fn rv_patch_j(out: &mut VecI64, at: i64, rd: i64, off: i64) -> void {
+    let ins = rv_j(rd, off)
+    vec_set(out, at, ins & 255)
+    vec_set(out, at + 1, (ins >> 8) & 255)
+    vec_set(out, at + 2, (ins >> 16) & 255)
+    vec_set(out, at + 3, (ins >> 24) & 255)
+}
+
+fn rv_patch_b(out: &mut VecI64, at: i64, f3: i64, rs1: i64, rs2: i64, off: i64) -> void {
+    let ins = rv_b(f3, rs1, rs2, off)
+    vec_set(out, at, ins & 255)
+    vec_set(out, at + 1, (ins >> 8) & 255)
+    vec_set(out, at + 2, (ins >> 16) & 255)
+    vec_set(out, at + 3, (ins >> 24) & 255)
+}
+
+// --- PREPROCESSOR: LOWER `0x...` HEX & `"string"` LITERALS ------------------
+
+fn rv_is_hex(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return 1 }
+    if c >= 65 && c <= 70 { return 1 }
+    if c >= 97 && c <= 102 { return 1 }
+    return 0
+}
+
+fn rv_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return 10 + c - 65 }
+    return 10 + c - 97
+}
+
+fn rv_push_dec(out: &mut VecI64, val: i64) -> void {
+    if val == 0 { vec_push(out, 48) return }
+    let mut d = vec_new()
+    let mut v = val
+    while v > 0 {
+        vec_push(&mut d, 48 + (v % 10))
+        v = v / 10
+    }
+    let mut i = vec_len(&d) - 1
+    while i >= 0 {
+        vec_push(out, vec_get(&d, i))
+        i = i - 1
+    }
+}
+
+fn rv_preprocess(src_in: &VecI64, rodata_base: i64, out_src: &mut VecI64, rodata: &mut VecI64) -> void {
+    let n = vec_len(src_in)
+    let mut i = 0
+    while i < n {
+        let c = vec_get(src_in, i)
+        // Preserve // line comments verbatim
+        if c == 47 && i + 1 < n && vec_get(src_in, i + 1) == 47 {
+            while i < n && vec_get(src_in, i) != 10 {
+                vec_push(out_src, vec_get(src_in, i))
+                i = i + 1
+            }
+            continue
+        }
+        // Lower `"..."` -> `rodata_ptr` (null-terminated C string in DRAM rodata!)
+        if c == 34 {
+            i = i + 1
+            let ptr = rodata_base + vec_len(rodata)
+            while i < n && vec_get(src_in, i) != 34 {
+                let ch = vec_get(src_in, i)
+                if ch == 92 && i + 1 < n {
+                    i = i + 1
+                    let esc = vec_get(src_in, i)
+                    if esc == 110 { vec_push(rodata, 10) }
+                    else if esc == 114 { vec_push(rodata, 13) }
+                    else if esc == 116 { vec_push(rodata, 9) }
+                    else { vec_push(rodata, esc) }
+                } else {
+                    vec_push(rodata, ch)
+                }
+                i = i + 1
+            }
+            if i < n && vec_get(src_in, i) == 34 { i = i + 1 }
+            vec_push(rodata, 0)
+            rv_push_dec(out_src, ptr)
+            continue
+        }
+        // Lower `0x...` / `0X...` -> decimal integer (unsigned 32-bit in i64)
+        if c == 48 && i + 2 < n && (vec_get(src_in, i + 1) == 120 || vec_get(src_in, i + 1) == 88) && rv_is_hex(vec_get(src_in, i + 2)) == 1 {
+            i = i + 2
+            let mut val = 0
+            while i < n && rv_is_hex(vec_get(src_in, i)) == 1 {
+                val = (val << 4) | rv_hex_val(vec_get(src_in, i))
+                i = i + 1
+            }
+            rv_push_dec(out_src, val)
+            continue
+        }
+        vec_push(out_src, c)
+        i = i + 1
+    }
+}
+
+// --- BUILT-IN HARDWARE RUNTIME (STUBS AT START OF IRAM) ---------------------
+// rt[0] = main_call_patch_off
+// rt[1] = usb_putc_off
+// rt[2] = usb_flush_off
+// rt[3] = usb_puts_off
+// rt[4] = usb_print_i64_off
+// rt[5] = delay_off
+
+fn rv_emit_runtime(code: &mut VecI64, sp_top: i64, is_esp: i64, rt: &mut VecI64) -> void {
+    // 0: _start: set SP (for ESP), disable WDTs (for ESP), jal main, trap loop
+    if is_esp == 1 {
+        rv_li(code, 2, sp_top) // sp = DRAM top
+        // RTC_CNTL_WDTWPROTECT = 0x600080A8 <- 0x50D83AA1; CONFIG0 = 0x60008090 <- 0
+        rv_li(code, 5, 1610645672) rv_li(code, 6, 1356348065) emit_i32(code, rv_s(0, 6, 5, 2))
+        rv_li(code, 5, 1610645648) emit_i32(code, rv_s(0, 0, 5, 2))
+        // SWD_WPROTECT = 0x600080B0 <- 0x8F1D312A; SWD_CONF = 0x600080AC <- 0x40000000
+        rv_li(code, 5, 1610645680) rv_li(code, 6, 2401055018) emit_i32(code, rv_s(0, 6, 5, 2))
+        rv_li(code, 5, 1610645676) rv_li(code, 6, 1073741824) emit_i32(code, rv_s(0, 6, 5, 2))
+        // TIMG0_WDTWPROTECT = 0x6001F064 <- 0x50D83AA1; CONFIG0 = 0x6001F048 <- 0
+        rv_li(code, 5, 1610739812) rv_li(code, 6, 1356348065) emit_i32(code, rv_s(0, 6, 5, 2))
+        rv_li(code, 5, 1610739784) emit_i32(code, rv_s(0, 0, 5, 2))
+    }
+    let main_call = vec_len(code)
+    emit_i32(code, rv_j(1, 0)) // jal ra, main (patched later)
+    emit_i32(code, rv_j(0, 0)) // halt: j halt
+
+    // usb_putc(a0 = byte): waits for FIFO space (bounded so headless boot never hangs!), writes byte, flushes on '\n'
+    let off_putc = vec_len(code)
+    rv_li(code, 5, RV_USB_EP1)
+    rv_li(code, 7, 40000)
+    let pc_wt = vec_len(code)
+    emit_i32(code, rv_i(4, 5, 2, 6, 3))    // lw t1, 4(t0)
+    emit_i32(code, rv_i(2, 6, 7, 6, 19))   // andi t1, t1, 2 (TX_FREE)
+    emit_i32(code, rv_b(1, 6, 0, 12))      // bne t1, x0, ready
+    emit_i32(code, rv_i(-1, 7, 0, 7, 19))
+    emit_i32(code, rv_b(1, 7, 0, pc_wt - vec_len(code)))
+    emit_i32(code, rv_s(0, 10, 5, 2))      // sw a0, 0(t0)
+    emit_i32(code, rv_i(10, 0, 0, 6, 19))  // li t1, 10
+    emit_i32(code, rv_b(1, 10, 6, 12))     // bne a0, t1, +12
+    emit_i32(code, rv_i(1, 0, 0, 6, 19))
+    emit_i32(code, rv_s(4, 6, 5, 2))       // sw 1, 4(t0) (WR_DONE)
+    emit_i32(code, 32871)                  // ret
+
+    // usb_flush(): writes 1 to EP1_CONF_REG
+    let off_flush = vec_len(code)
+    rv_li(code, 5, RV_USB_CONF)
+    emit_i32(code, rv_i(1, 0, 0, 6, 19))
+    emit_i32(code, rv_s(0, 6, 5, 2))
+    emit_i32(code, 32871)
+
+    // usb_puts(a0 = null-terminated DRAM ptr): FIFO-safe lossless stream + single flush!
+    let off_puts = vec_len(code)
+    rv_li(code, 5, RV_USB_EP1)
+    let ps_lp = vec_len(code)
+    emit_i32(code, rv_i(0, 10, 4, 6, 3))    // lbu t1, 0(a0)
+    emit_i32(code, rv_b(0, 6, 0, 44))       // beq t1, x0, done (+44)
+    rv_li(code, 7, 40000)
+    let ps_wt = vec_len(code)
+    emit_i32(code, rv_i(4, 5, 2, 28, 3))    // lw t3, 4(t0)
+    emit_i32(code, rv_i(2, 28, 7, 28, 19))  // andi t3, t3, 2 (TX_FREE)
+    emit_i32(code, rv_b(1, 28, 0, 12))      // bne t3, x0, write
+    emit_i32(code, rv_i(-1, 7, 0, 7, 19))
+    emit_i32(code, rv_b(1, 7, 0, ps_wt - vec_len(code)))
+    emit_i32(code, rv_s(0, 6, 5, 2))        // sw t1, 0(t0)
+    emit_i32(code, rv_i(1, 10, 0, 10, 19))  // addi a0, a0, 1
+    emit_i32(code, rv_j(0, ps_lp - vec_len(code)))
+    // done: flush
+    emit_i32(code, rv_i(1, 0, 0, 6, 19))
+    emit_i32(code, rv_s(4, 6, 5, 2))        // sw 1, 4(t0) (EP1_CONF)
+    emit_i32(code, 32871)
+
+    // usb_print_i64(a0 = signed 32-bit int): waits for FIFO space, emits decimal + flushes!
+    let off_pi64 = vec_len(code)
+    emit_i32(code, rv_i(-32, 2, 0, 2, 19)) // addi sp, sp, -32
+    rv_mv(code, 28, 10)                    // t3 = val
+    emit_i32(code, rv_b(5, 28, 0, 20))     // bge t3, x0, pos (+20)
+    rv_li(code, 5, RV_USB_EP1)
+    emit_i32(code, rv_i(45, 0, 0, 6, 19))
+    emit_i32(code, rv_s(0, 6, 5, 2))
+    emit_i32(code, rv_r(32, 28, 0, 0, 28, 51)) // sub t3, x0, t3
+    emit_i32(code, rv_i(0, 0, 0, 29, 19))  // t4 = count = 0
+    emit_i32(code, rv_i(10, 0, 0, 30, 19)) // t5 = 10
+    let pi_lp = vec_len(code)
+    emit_i32(code, rv_r(1, 30, 28, 6, 6, 51))  // remu t1, t3, t5
+    emit_i32(code, rv_r(1, 30, 28, 5, 28, 51)) // divu t3, t3, t5
+    emit_i32(code, rv_i(48, 6, 0, 6, 19))      // addi t1, t1, '0'
+    emit_i32(code, rv_r(0, 29, 2, 0, 5, 51))   // add t0, sp, t4
+    emit_i32(code, rv_s(0, 6, 5, 0))           // sb t1, 0(t0)
+    emit_i32(code, rv_i(1, 29, 0, 29, 19))     // t4 += 1
+    emit_i32(code, rv_b(1, 28, 0, pi_lp - vec_len(code))) // bne t3, x0, pi_lp
+    // wait FIFO space once (up to 11 digits fits easily in 64-byte EP1 FIFO!)
+    rv_li(code, 5, RV_USB_EP1)
+    rv_li(code, 7, 40000)
+    let pi_wt = vec_len(code)
+    emit_i32(code, rv_i(4, 5, 2, 6, 3))
+    emit_i32(code, rv_i(2, 6, 7, 6, 19))
+    emit_i32(code, rv_b(1, 6, 0, 12))
+    emit_i32(code, rv_i(-1, 7, 0, 7, 19))
+    emit_i32(code, rv_b(1, 7, 0, pi_wt - vec_len(code)))
+    let po_lp = vec_len(code)
+    emit_i32(code, rv_i(-1, 29, 0, 29, 19))    // t4 -= 1
+    emit_i32(code, rv_r(0, 29, 2, 0, 31, 51))  // add t6, sp, t4
+    emit_i32(code, rv_i(0, 31, 4, 6, 3))       // lbu t1, 0(t6)
+    emit_i32(code, rv_s(0, 6, 5, 2))           // sw t1, 0(t0)
+    emit_i32(code, rv_b(1, 29, 0, po_lp - vec_len(code))) // bne t4, x0, po_lp
+    emit_i32(code, rv_i(1, 0, 0, 6, 19))
+    emit_i32(code, rv_s(4, 6, 5, 2))           // flush EP1_CONF
+    emit_i32(code, rv_i(32, 2, 0, 2, 19))      // addi sp, sp, 32
+    emit_i32(code, 32871)
+
+    // delay(a0 = iterations): tight countdown loop
+    let off_delay = vec_len(code)
+    let dl_lp = vec_len(code)
+    emit_i32(code, rv_b(7, 0, 10, 12))     // bgeu x0, a0, done (+12)
+    emit_i32(code, rv_i(-1, 10, 0, 10, 19))// addi a0, a0, -1
+    emit_i32(code, rv_j(0, dl_lp - vec_len(code)))
+    emit_i32(code, 32871)
+
+    vec_push(rt, main_call)
+    vec_push(rt, off_putc)
+    vec_push(rt, off_flush)
+    vec_push(rt, off_puts)
+    vec_push(rt, off_pi64)
+    vec_push(rt, off_delay)
+}
+
+// --- COMPILE ONE OPTIMIZED IR FUNCTION TO RV32IM MACHINE CODE ---------------
+
+fn rv_cc_f3(cc: i64) -> i64 {
+    if cc == 0 { return 0 } // eq
+    if cc == 1 { return 1 } // ne
+    if cc == 2 { return 4 } // lt
+    if cc == 4 { return 5 } // ge (swap args for gt!)
+    if cc == 5 { return 5 } // ge
+    return 4
+}
+
+fn rv_emit_ir_func(
+    ir: &VecI64, meta: &VecI64, rt: &VecI64,
+    fn_hashes: &VecI64, call_patches: &mut VecI64, code: &mut VecI64
+) -> void {
+    let nv = vec_get(meta, 0) + 2
+    let nl = vec_get(meta, 1) + 4
+    let mut fsz = (nv + 4) * 4
+    while (fsz % 16) != 0 { fsz = fsz + 4 }
+    if fsz > 1920 { fsz = 1920 }
+
+    // Prologue: save ra, s0; set s0 = old sp; sub sp, sp, fsz
+    emit_i32(code, rv_i(0 - fsz, 2, 0, 2, 19)) // addi sp, sp, -fsz
+    emit_i32(code, rv_s(fsz - 4, 1, 2, 2))     // sw ra, (fsz-4)(sp)
+    emit_i32(code, rv_s(fsz - 8, 8, 2, 2))     // sw s0, (fsz-8)(sp)
+    emit_i32(code, rv_i(fsz, 2, 0, 8, 19))     // addi s0, sp, fsz
+
+    let mut lbl_off = vec_filled(nl, -1)
+    let mut j_patches = vec_new() // [at, lid, kind(0=j,1=jz,2=jnz,3=jcc,4=jcc_inv), cc, rs1, rs2]
+    let mut call_args = vec_new()
+    let mut epi_patches = vec_new()
+
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+
+        if op == IR_LABEL {
+            if a >= 0 && a < nl { vec_set(&mut lbl_off, a, vec_len(code)) }
+        } else if op == IR_PARAM {
+            rv_store_v(code, dst, 10 + a) // a0..a5
+        } else if op == IR_CONST {
+            rv_li(code, 5, a)
+            rv_store_v(code, dst, 5)
+        } else if op == IR_MOV {
+            rv_load_v(code, a, 5)
+            rv_store_v(code, dst, 5)
+        } else if op >= IR_ADD && op <= IR_SHR {
+            rv_load_v(code, a, 5)
+            rv_load_v(code, b, 6)
+            if op == IR_ADD { emit_i32(code, rv_r(0, 6, 5, 0, 5, 51)) }
+            else if op == IR_SUB { emit_i32(code, rv_r(32, 6, 5, 0, 5, 51)) }
+            else if op == IR_MUL { emit_i32(code, rv_r(1, 6, 5, 0, 5, 51)) }
+            else if op == IR_DIV { emit_i32(code, rv_r(1, 6, 5, 4, 5, 51)) }
+            else if op == IR_MOD { emit_i32(code, rv_r(1, 6, 5, 6, 5, 51)) }
+            else if op == IR_AND { emit_i32(code, rv_r(0, 6, 5, 7, 5, 51)) }
+            else if op == IR_OR  { emit_i32(code, rv_r(0, 6, 5, 6, 5, 51)) }
+            else if op == IR_XOR { emit_i32(code, rv_r(0, 6, 5, 4, 5, 51)) }
+            else if op == IR_SHL { emit_i32(code, rv_r(0, 6, 5, 1, 5, 51)) }
+            else { emit_i32(code, rv_r(0, 6, 5, 5, 5, 51)) } // srl
+            rv_store_v(code, dst, 5)
+        } else if op >= IR_ADD_IMM && op <= IR_AND_IMM {
+            rv_load_v(code, a, 5)
+            if op == IR_ADD_IMM {
+                if b >= -2048 && b <= 2047 { emit_i32(code, rv_i(b, 5, 0, 5, 19)) }
+                else { rv_li(code, 6, b) emit_i32(code, rv_r(0, 6, 5, 0, 5, 51)) }
+            } else if op == IR_MUL_IMM {
+                rv_li(code, 6, b) emit_i32(code, rv_r(1, 6, 5, 0, 5, 51))
+            } else if op == IR_SHL_IMM {
+                emit_i32(code, rv_i(b & 31, 5, 1, 5, 19))
+            } else if op == IR_SHR_IMM {
+                emit_i32(code, rv_i(b & 31, 5, 5, 5, 19))
+            } else {
+                if b >= -2048 && b <= 2047 { emit_i32(code, rv_i(b, 5, 7, 5, 19)) }
+                else { rv_li(code, 6, b) emit_i32(code, rv_r(0, 6, 5, 7, 5, 51)) }
+            }
+            rv_store_v(code, dst, 5)
+        } else if op == IR_DIV_IMM || op == IR_MOD_IMM || op == IR_OR_IMM || op == IR_XOR_IMM {
+            rv_load_v(code, a, 5)
+            rv_li(code, 6, b)
+            if op == IR_DIV_IMM { emit_i32(code, rv_r(1, 6, 5, 4, 5, 51)) }
+            else if op == IR_MOD_IMM { emit_i32(code, rv_r(1, 6, 5, 6, 5, 51)) }
+            else if op == IR_OR_IMM { emit_i32(code, rv_r(0, 6, 5, 6, 5, 51)) }
+            else { emit_i32(code, rv_r(0, 6, 5, 4, 5, 51)) }
+            rv_store_v(code, dst, 5)
+        } else if op == IR_NEG {
+            rv_load_v(code, a, 5)
+            emit_i32(code, rv_r(32, 5, 0, 0, 5, 51))
+            rv_store_v(code, dst, 5)
+        } else if op == IR_BNOT {
+            rv_load_v(code, a, 5)
+            emit_i32(code, rv_i(-1, 5, 4, 5, 19)) // xori t0, t0, -1
+            rv_store_v(code, dst, 5)
+        } else if op == IR_NOT {
+            rv_load_v(code, a, 5)
+            emit_i32(code, rv_i(1, 5, 3, 5, 19)) // sltiu t0, t0, 1
+            rv_store_v(code, dst, 5)
+        } else if op >= IR_EQ && op <= IR_GE {
+            let cc = op - IR_EQ
+            rv_load_v(code, a, 5)
+            rv_load_v(code, b, 6)
+            if cc == 0 {
+                emit_i32(code, rv_r(32, 6, 5, 0, 5, 51))
+                emit_i32(code, rv_i(1, 5, 3, 5, 19))
+            } else if cc == 1 {
+                emit_i32(code, rv_r(32, 6, 5, 0, 5, 51))
+                emit_i32(code, rv_r(0, 5, 0, 3, 5, 51)) // sltu t0, x0, t0
+            } else if cc == 2 {
+                emit_i32(code, rv_r(0, 6, 5, 2, 5, 51)) // slt t0, t0, t1
+            } else if cc == 3 {
+                emit_i32(code, rv_r(0, 5, 6, 2, 5, 51)) // slt t0, t1, t0
+                emit_i32(code, rv_i(1, 5, 4, 5, 19))    // xori 1
+            } else if cc == 4 {
+                emit_i32(code, rv_r(0, 5, 6, 2, 5, 51)) // slt t0, t1, t0
+            } else {
+                emit_i32(code, rv_r(0, 6, 5, 2, 5, 51)) // slt t0, t0, t1
+                emit_i32(code, rv_i(1, 5, 4, 5, 19))
+            }
+            rv_store_v(code, dst, 5)
+        } else if op == IR_JMP {
+            vec_push(&mut j_patches, vec_len(code))
+            vec_push(&mut j_patches, a)
+            vec_push(&mut j_patches, 0)
+            vec_push(&mut j_patches, 0)
+            emit_i32(code, rv_j(0, 0))
+        } else if op == IR_JZ || op == IR_JNZ {
+            rv_load_v(code, a, 5)
+            // Skip past j if condition NOT taken
+            if op == IR_JZ { emit_i32(code, rv_b(1, 5, 0, 8)) } // bne t0, x0, +8
+            else { emit_i32(code, rv_b(0, 5, 0, 8)) }           // beq t0, x0, +8
+            vec_push(&mut j_patches, vec_len(code))
+            vec_push(&mut j_patches, b)
+            vec_push(&mut j_patches, 0)
+            vec_push(&mut j_patches, 0)
+            emit_i32(code, rv_j(0, 0))
+        } else if op == IR_JCC || op == IR_JCC_IMM {
+            let lid = dst / 16
+            let cc = dst % 16
+            rv_load_v(code, a, 5)
+            if op == IR_JCC { rv_load_v(code, b, 6) } else { rv_li(code, 6, b) }
+            // Invert cc to skip over the unconditional jal (handles arbitrarily large loops!)
+            let inv = ir_invert_cc(cc)
+            if inv == 3 {
+                // LE: bge t1, t0 -> skip
+                emit_i32(code, rv_b(5, 6, 5, 8))
+            } else if inv == 4 {
+                // GT: blt t1, t0 -> skip
+                emit_i32(code, rv_b(4, 6, 5, 8))
+            } else {
+                emit_i32(code, rv_b(rv_cc_f3(inv), 5, 6, 8))
+            }
+            vec_push(&mut j_patches, vec_len(code))
+            vec_push(&mut j_patches, lid)
+            vec_push(&mut j_patches, 0)
+            vec_push(&mut j_patches, 0)
+            emit_i32(code, rv_j(0, 0))
+        } else if op == IR_ARG {
+            vec_push(&mut call_args, a)
+        } else if op == IR_CALL || op == IR_TAILCALL {
+            let ac = vec_len(&call_args)
+            if a == RV_H_MMIO_W {
+                rv_load_v(code, vec_get(&call_args, 0), 5)
+                rv_load_v(code, vec_get(&call_args, 1), 6)
+                emit_i32(code, rv_s(0, 6, 5, 2)) // sw t1, 0(t0)
+                vec_clear(&mut call_args)
+                if dst >= 0 { rv_store_v(code, dst, 0) }
+            } else if a == RV_H_MMIO_R {
+                rv_load_v(code, vec_get(&call_args, 0), 5)
+                emit_i32(code, rv_i(0, 5, 2, 5, 3)) // lw t0, 0(t0)
+                vec_clear(&mut call_args)
+                if dst >= 0 { rv_store_v(code, dst, 5) }
+            } else {
+                let mut ai = 0
+                while ai < ac {
+                    rv_load_v(code, vec_get(&call_args, ai), 10 + ai)
+                    ai = ai + 1
+                }
+                vec_clear(&mut call_args)
+                if a == RV_H_USB_PUTC {
+                    emit_i32(code, rv_j(1, vec_get(rt, 1) - vec_len(code)))
+                } else if a == RV_H_USB_FLUSH {
+                    emit_i32(code, rv_j(1, vec_get(rt, 2) - vec_len(code)))
+                } else if a == RV_H_USB_PUTS {
+                    emit_i32(code, rv_j(1, vec_get(rt, 3) - vec_len(code)))
+                } else if a == RV_H_USB_PI64 {
+                    emit_i32(code, rv_j(1, vec_get(rt, 4) - vec_len(code)))
+                } else if a == RV_H_DELAY {
+                    emit_i32(code, rv_j(1, vec_get(rt, 5) - vec_len(code)))
+                } else {
+                    vec_push(call_patches, vec_len(code))
+                    vec_push(call_patches, a)
+                    emit_i32(code, rv_j(1, 0)) // jal ra, target (patched later)
+                }
+                if op == IR_TAILCALL {
+                    vec_push(&mut epi_patches, vec_len(code))
+                    emit_i32(code, rv_j(0, 0))
+                } else if dst >= 0 {
+                    rv_store_v(code, dst, 10) // a0
+                }
+            }
+        } else if op == IR_RET {
+            if a >= 0 { rv_load_v(code, a, 10) } else { emit_i32(code, rv_i(0, 0, 0, 10, 19)) }
+            vec_push(&mut epi_patches, vec_len(code))
+            emit_i32(code, rv_j(0, 0))
+        }
+        p = p + 4
+    }
+
+    // Epilogue
+    let epi_off = vec_len(code)
+    let mut ei = 0
+    while ei < vec_len(&epi_patches) {
+        let at = vec_get(&epi_patches, ei)
+        rv_patch_j(code, at, 0, epi_off - at)
+        ei = ei + 1
+    }
+    emit_i32(code, rv_i(fsz - 4, 2, 2, 1, 3)) // lw ra, (fsz-4)(sp)
+    emit_i32(code, rv_i(fsz - 8, 2, 2, 8, 3)) // lw s0, (fsz-8)(sp)
+    emit_i32(code, rv_i(fsz, 2, 0, 2, 19))    // addi sp, sp, fsz
+    emit_i32(code, 32871)                     // ret
+
+    // Patch intra-function jumps
+    let mut ji = 0
+    while ji < vec_len(&j_patches) {
+        let at = vec_get(&j_patches, ji)
+        let lid = vec_get(&j_patches, ji + 1)
+        let tgt = vec_get(&lbl_off, lid)
+        if tgt >= 0 { rv_patch_j(code, at, 0, tgt - at) }
+        ji = ji + 4
+    }
+}
+
+// --- PUBLIC ENTRY POINT: COMPILE FULL `.pnk` TO RV32IM + `.rodata` -----------
+
+fn rv_find_fn(fn_hashes: &VecI64, h: i64) -> i64 {
+    let mut i = 0
+    while i < vec_len(fn_hashes) {
+        if vec_get(fn_hashes, i) == h { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn compile_rv32_program(src_raw: &VecI64, chip_mode: i64, code_out: &mut VecI64, rodata_out: &mut VecI64) -> void {
+    // chip_mode: 0=raw rv32, 1=esp32c3, 2=esp32c6, 3=esp32h2
+    // NOTE: On ESP32-C3, 0x3FC80000 aliases 0x40380000 (same physical SRAM)!
+    // Place DRAM .rodata at 0x3FC90000 (+64 KB) so it NEVER overlaps IRAM code at 0x40380000!
+    let mut rodata_base = 1070137344 // 0x3FC90000 (ESP32-C3 DRAM + 64KB)
+    let mut sp_top = 1070460928      // 0x3FCDF000
+    let mut is_esp = 0
+    if chip_mode == 1 { is_esp = 1  rodata_base = 1070137344  sp_top = 1070460928 }
+    else if chip_mode == 2 { is_esp = 1  rodata_base = 1082195968  sp_top = 1082589184 } // 0x40810000 / 0x40870000
+    else if chip_mode == 3 { is_esp = 1  rodata_base = 1082195968  sp_top = 1082392576 } // 0x40810000 / 0x40840000
+    else { rodata_base = 1070137344  sp_top = 1070460928 }
+
+    let mut src_buf = vec_new()
+    rv_preprocess(src_raw, rodata_base, &mut src_buf, rodata_out)
+    let src = &src_buf
+    let n = vec_len(src)
+
+    // If raw rv32 unit test (verify.sh: tiny 2-line test), emit runtime only if `main` found
+    let mut fn_hashes = vec_new()
+    let mut fn_np = vec_new()
+    let mut fn_pstart = vec_new()
+    let mut fn_bpos = vec_new()
+    let mut st = vec_filled(8, 0)
+    vec_set(&mut st, 1, n)
+
+    while vec_get(&st, 0) < n {
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) >= n { break }
+        let kw = read_hash(src, &mut st)
+        if kw != hash_fn() {
+            while vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) != 10 {
+                vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            }
+            continue
+        }
+        skip_ws(src, &mut st)
+        let fh = read_hash(src, &mut st)
+        skip_ws(src, &mut st)
+        let ps = vec_get(&st, 0)
+        let mut np = 0
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 40 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            while vec_get(&st, 0) < n {
+                skip_ws(src, &mut st)
+                if vec_get(src, vec_get(&st, 0)) == 41 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) break }
+                let _pn = read_hash(src, &mut st)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 58 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                skip_type(src, &mut st)
+                np = np + 1
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 44 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            }
+        }
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) + 1 < n && vec_get(src, vec_get(&st, 0)) == 45 && vec_get(src, vec_get(&st, 0) + 1) == 62 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 2)
+            skip_type(src, &mut st)
+        }
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 123 {
+            let bpos = vec_get(&st, 0)
+            vec_push(&mut fn_hashes, fh)
+            vec_push(&mut fn_np, np)
+            vec_push(&mut fn_pstart, ps)
+            vec_push(&mut fn_bpos, bpos)
+            let mut depth = 1
+            vec_set(&mut st, 0, bpos + 1)
+            while vec_get(&st, 0) < n && depth > 0 {
+                let c = vec_get(src, vec_get(&st, 0))
+                if c == 47 && vec_get(&st, 0) + 1 < n && vec_get(src, vec_get(&st, 0) + 1) == 47 {
+                    while vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) != 10 {
+                        vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                    }
+                } else if c == 123 { depth = depth + 1 }
+                else if c == 125 { depth = depth - 1 }
+                vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            }
+        }
+    }
+
+    let nfns = vec_len(&fn_hashes)
+    if nfns == 0 {
+        emit_i32(code_out, 1299)
+        emit_i32(code_out, 32871)
+        return
+    }
+
+    // Check raw minimal snippet (no ESP target & single tiny fn) -> compatible with punk_targets.pnk!
+    let mut rt = vec_new()
+    if is_esp == 1 {
+        rv_emit_runtime(code_out, sp_top, 1, &mut rt)
+    } else {
+        // Reserve minimal jump-to-main + stubs
+        rv_emit_runtime(code_out, sp_top, 0, &mut rt)
+    }
+
+    let mut fn_offs = vec_filled(nfns, 0)
+    let mut call_patches = vec_new()
+    let mut inl_meta = vec_new()
+    let mut inl_data = vec_new()
+
+    let mut fi = 0
+    while fi < nfns {
+        let fh = vec_get(&fn_hashes, fi)
+        let np = vec_get(&fn_np, fi)
+        vec_set(&mut st, 0, vec_get(&fn_pstart, fi))
+        let mut pnames = vec_new()
+        let mut pis_refs = vec_new()
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 40 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            while vec_get(&st, 0) < n {
+                skip_ws(src, &mut st)
+                if vec_get(src, vec_get(&st, 0)) == 41 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) break }
+                let pn = read_hash(src, &mut st)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 58 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                let isr = skip_type(src, &mut st)
+                vec_push(&mut pnames, pn)
+                vec_push(&mut pis_refs, isr)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 44 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            }
+        }
+        vec_set(&mut st, 0, vec_get(&fn_bpos, fi) + 1)
+        let mut ir_buf = vec_new()
+        let mut ir_meta = vec_filled(6, 0)
+        vec_set(&mut ir_meta, 3, -1)
+        vec_set(&mut ir_meta, 4, -1)
+        vec_set(&mut ir_meta, 5, fh)
+        let mut ir_vars = vec_new()
+        let mut ip = 0
+        while ip < np {
+            let pv = ir_new_vreg(&mut ir_meta)
+            ir_emit(&mut ir_buf, IR_PARAM, pv, ip, 0)
+            ir_def_var(&mut ir_vars, vec_get(&pnames, ip), pv, vec_get(&pis_refs, ip))
+            ip = ip + 1
+        }
+        ir_lower_block(src, &mut st, &mut ir_vars, &mut ir_meta, &mut ir_buf)
+        if vec_get(&ir_meta, 2) == 0 {
+            opt_inline_calls(&mut ir_buf, &mut ir_meta, &inl_meta, &inl_data)
+            opt_run_all(&mut ir_buf, &mut ir_meta)
+            if fh != hash_main() && inl_can_archive(&ir_buf) == 1 {
+                inl_archive(fh, &ir_buf, vec_get(&ir_meta, 0), vec_get(&ir_meta, 1), &mut inl_meta, &mut inl_data)
+            }
+            vec_set(&mut fn_offs, fi, vec_len(code_out))
+            rv_emit_ir_func(&ir_buf, &ir_meta, &rt, &fn_hashes, &mut call_patches, code_out)
+        } else {
+            vec_set(&mut fn_offs, fi, vec_len(code_out))
+            emit_i32(code_out, 32871)
+        }
+        fi = fi + 1
+    }
+
+    // Patch _start -> main
+    let midx = rv_find_fn(&fn_hashes, hash_main())
+    if midx >= 0 {
+        let m_at = vec_get(&rt, 0)
+        rv_patch_j(code_out, m_at, 1, vec_get(&fn_offs, midx) - m_at)
+    }
+    // Patch inter-function calls
+    let mut ci = 0
+    while ci < vec_len(&call_patches) {
+        let at = vec_get(&call_patches, ci)
+        let ch = vec_get(&call_patches, ci + 1)
+        let fidx = rv_find_fn(&fn_hashes, ch)
+        if fidx >= 0 {
+            rv_patch_j(code_out, at, 1, vec_get(&fn_offs, fidx) - at)
+        }
+        ci = ci + 2
+    }
+}
+
+// Build valid Espressif 0xE9 ROM bootloader image (1 or 2 segments: IRAM + optional DRAM rodata)
+fn build_esp_image(out: &mut VecI64, rv_code: &VecI64, rodata: &VecI64, chip_mode: i64) -> void {
+    let mut chip_id = 5      // ESP32-C3
+    let mut entry = 1077411840 // 0x40380000
+    let mut ro_addr = 1070137344 // 0x3FC90000 (+64KB above 0x3FC80000/0x40380000 alias!)
+    if chip_mode == 2 { chip_id = 13  entry = 1082130432  ro_addr = 1082195968 } // ESP32-C6
+    else if chip_mode == 3 { chip_id = 16  entry = 1082130432  ro_addr = 1082195968 } // ESP32-H2
+
+    // Pad segment lengths to 4-byte boundary
+    let mut clen = vec_len(rv_code)
+    let cpad = (4 - (clen % 4)) % 4
+    let mut rlen = vec_len(rodata)
+    let rpad = (4 - (rlen % 4)) % 4
+    let nseg = if rlen > 0 { 2 } else { 1 }
+
+    emit_u8(out, 233) // 0xE9 ESP_IMAGE_HEADER_MAGIC
+    emit_u8(out, nseg)
+    emit_u8(out, 2)   // spi_mode = DIO
+    emit_u8(out, 47)  // spi_speed=40MHz | spi_size=4MB
+    emit_i32(out, entry)
+    emit_u8(out, 238) // wp_pin = 0xEE
+    emit_u8(out, 0) emit_u8(out, 0) emit_u8(out, 0)
+    emit_u16(out, chip_id)
+    emit_u8(out, 0)
+    let mut zi = 0
+    while zi < 8 { emit_u8(out, 0) zi = zi + 1 }
+    emit_u8(out, 0) // hash_appended = 0
+
+    let mut xsum = 239 // 0xEF seed
+    // Segment 0: code (IRAM)
+    emit_i32(out, entry)
+    emit_i32(out, clen + cpad)
+    let mut i = 0
+    while i < clen {
+        let b = vec_get(rv_code, i)
+        emit_u8(out, b)
+        xsum = xsum ^ b
+        i = i + 1
+    }
+    i = 0
+    while i < cpad { emit_u8(out, 0) i = i + 1 }
+
+    // Segment 1: rodata strings (DRAM)
+    if rlen > 0 {
+        emit_i32(out, ro_addr)
+        emit_i32(out, rlen + rpad)
+        i = 0
+        while i < rlen {
+            let b = vec_get(rodata, i)
+            emit_u8(out, b)
+            xsum = xsum ^ b
+            i = i + 1
+        }
+        i = 0
+        while i < rpad { emit_u8(out, 0) i = i + 1 }
+    }
+
+    while (vec_len(out) % 16) != 15 { emit_u8(out, 0) }
+    emit_u8(out, xsum & 255)
+}
