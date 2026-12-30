@@ -1,6 +1,6 @@
 // ============================================================================
 // punk Native Optimizing Compiler — Phase 3: Liveness & Linear Scan RegAlloc
-// Allocates up to 11 x86-64 hardware registers:
+// Allocates up to 11 x86-64 hardware registers with ABI register coalescing:
 //   Caller-saved (6): %rsi(6), %rdi(7), %r8(8), %r9(9), %r10(10), %r11(11)
 //   Callee-saved (5): %rbx(3), %r13(13), %r14(14), %r15(15), %r12(12, ELF)
 //   Scratch/ABI  (3): %rax(0), %rcx(1), %rdx(2)
@@ -14,6 +14,14 @@ fn ra_touch_vreg(v: i64, pos: i64, lstart: &mut VecI64, lend: &mut VecI64) -> vo
     if pos > vec_get(lend, v) { vec_set(lend, v, pos) }
 }
 
+fn ra_abi_hint_reg(idx: i64) -> i64 {
+    if idx == 0 { return 7 } // rdi
+    if idx == 1 { return 6 } // rsi
+    if idx == 4 { return 8 } // r8
+    if idx == 5 { return 9 } // r9
+    return -1
+}
+
 fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut VecI64, ra_out: &mut VecI64) -> void {
     let nv = vec_get(meta, 0)
     let n = vec_len(ir)
@@ -21,11 +29,12 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
 
     let mut lstart = vec_filled(nv, -1)
     let mut lend = vec_filled(nv, -1)
+    let mut hint = vec_filled(nv, -1)
     let mut calls = vec_new()
     let mut label_pos = vec_filled(vec_get(meta, 1) + 4, -1)
     let mut loops = vec_new() // pairs [head_inst, back_inst]
 
-    // 1. Compute raw [lstart, lend], call sites, and natural loop ranges
+    // 1. Compute raw [lstart, lend], ABI coalescing hints, call sites, and natural loops
     let mut pos = 0
     while pos < ninst {
         let p = pos * 4
@@ -45,7 +54,15 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
                 }
             }
         }
-        if op == IR_CALL || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
+        if op == IR_PARAM && dst >= 0 && dst < nv {
+            let hr = ra_abi_hint_reg(a)
+            if hr >= 0 { vec_set(&mut hint, dst, hr) }
+        } else if op == IR_ARG && a >= 0 && a < nv && vec_get(&hint, a) < 0 {
+            let hr = ra_abi_hint_reg(b)
+            if hr >= 0 { vec_set(&mut hint, a, hr) }
+        }
+        if op == IR_CALL || op == IR_TAILCALL || op == IR_PRINTLN_I64 || op == IR_PRINT_I64 ||
+           op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
             vec_push(&mut calls, pos)
         }
         if op != IR_NOP {
@@ -53,25 +70,21 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
             if op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
                 ra_touch_vreg(dst, pos, &mut lstart, &mut lend)
             }
-            if op == IR_MOV || op == IR_NEG || op == IR_NOT ||
-               op == IR_ADD_IMM || op == IR_MUL_IMM || op == IR_SHL_IMM || op == IR_SHR_IMM || op == IR_AND_IMM ||
-               op == IR_JZ || op == IR_JNZ || op == IR_JCC_IMM || op == IR_ARG || op == IR_RET ||
-               op == IR_VPTR || op == IR_VLEN {
-                ra_touch_vreg(a, pos, &mut lstart, &mut lend)
-            } else if (op >= IR_ADD && op <= IR_SHR) || (op >= IR_EQ && op <= IR_GE) ||
-                      op == IR_JCC || op == IR_VLOAD || op == IR_VSTORE ||
-                      op == IR_MLOAD || op == IR_MSTORE || op == IR_BCHK ||
-                      op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
-                ra_touch_vreg(a, pos, &mut lstart, &mut lend)
-                ra_touch_vreg(b, pos, &mut lstart, &mut lend)
+            if ir_op_uses_a(op) == 1 { ra_touch_vreg(a, pos, &mut lstart, &mut lend) }
+            if ir_op_uses_b(op) == 1 {
+                if op == IR_BCHK && dst == 2 {
+                    // b unused
+                } else {
+                    ra_touch_vreg(b, pos, &mut lstart, &mut lend)
+                }
             }
         }
         pos = pos + 1
     }
 
-    // 2. Extend live intervals across loop back-edges (iterate twice for nested loops!)
+    // 2. Extend live intervals across loop back-edges (3 sweeps for deeply nested loops)
     let mut lp_pass = 0
-    while lp_pass < 2 {
+    while lp_pass < 3 {
         let mut li = 0
         while li < vec_len(&loops) {
             let lhead = vec_get(&loops, li)
@@ -90,7 +103,7 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
         lp_pass = lp_pass + 1
     }
 
-    // 3. Determine which vregs cross any call/SIMD site (cannot use caller-saved regs!)
+    // 3. Determine which vregs cross any call/SIMD/print site
     let mut cross = vec_filled(nv, 0)
     let mut ci = 0
     while ci < vec_len(&calls) {
@@ -99,7 +112,6 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
         while v < nv {
             let s = vec_get(&lstart, v)
             let e = vec_get(&lend, v)
-            // Strictly live across the call (defined before, used after)
             if s >= 0 && s < cpos && e > cpos {
                 vec_set(&mut cross, v, 1)
             }
@@ -108,7 +120,7 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
         ci = ci + 1
     }
 
-    // Compute loop-depth weighted priority for each vreg (for spill eviction)
+    // Compute loop-depth weighted priority for spill eviction
     let mut weight = vec_filled(nv, 1)
     let mut li2 = 0
     while li2 < vec_len(&loops) {
@@ -123,11 +135,9 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
             let b = vec_get(ir, q + 3)
             if op != IR_NOP {
                 if ir_has_dst(op) == 1 && d >= 0 && d < nv { vec_set(&mut weight, d, vec_get(&weight, d) + 8) }
-                if a >= 0 && a < nv && op != IR_CONST && op != IR_LABEL && op != IR_JMP && op != IR_CALL && op != IR_PARAM {
-                    vec_set(&mut weight, a, vec_get(&weight, a) + 8)
-                }
-                if b >= 0 && b < nv && ((op >= IR_ADD && op <= IR_SHR) || (op >= IR_EQ && op <= IR_GE) || op == IR_JCC || op == IR_VLOAD || op == IR_VSTORE || op == IR_MLOAD || op == IR_MSTORE) {
-                    vec_set(&mut weight, b, vec_get(&weight, b) + 8)
+                if ir_op_uses_a(op) == 1 && a >= 0 && a < nv { vec_set(&mut weight, a, vec_get(&weight, a) + 8) }
+                if ir_op_uses_b(op) == 1 && b >= 0 && b < nv {
+                    if !(op == IR_BCHK && d == 2) { vec_set(&mut weight, b, vec_get(&weight, b) + 8) }
                 }
             }
             p2 = p2 + 1
@@ -135,7 +145,7 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
         li2 = li2 + 2
     }
 
-    // 4. Sort live vregs by lstart ascending (insertion sort — nv is small per function)
+    // 4. Sort live vregs by lstart ascending
     let mut order = vec_new()
     let mut v = 0
     while v < nv {
@@ -157,7 +167,6 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
     }
 
     // 5. Linear Scan assignment across 6 caller-saved + 5 callee-saved hardware registers
-    // active_end[r] = end position of interval holding physical reg r (-1 if free)
     let mut active_end = vec_filled(16, -1)
     let mut active_vreg = vec_filled(16, -1)
     let mut caller_pool = vec_new()
@@ -184,10 +193,10 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
         let s = vec_get(&lstart, vr)
         let e = vec_get(&lend, vr)
 
-        // Expire finished intervals
+        // Expire finished intervals (<= s allows seamless register reuse when operand dies at s!)
         let mut r = 0
         while r < 16 {
-            if vec_get(&active_end, r) >= 0 && vec_get(&active_end, r) < s {
+            if vec_get(&active_end, r) >= 0 && vec_get(&active_end, r) <= s {
                 vec_set(&mut active_end, r, -1)
                 vec_set(&mut active_vreg, r, -1)
             }
@@ -196,11 +205,17 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
 
         let mut picked = -1
         if vec_get(&cross, vr) == 0 {
-            let mut pi = 0
-            while pi < vec_len(&caller_pool) {
-                let pr = vec_get(&caller_pool, pi)
-                if vec_get(&active_end, pr) < 0 { picked = pr  break }
-                pi = pi + 1
+            // Try ABI coalescing hint register first!
+            let hr = vec_get(&hint, vr)
+            if hr >= 0 && vec_get(&active_end, hr) < 0 {
+                picked = hr
+            } else {
+                let mut pi = 0
+                while pi < vec_len(&caller_pool) {
+                    let pr = vec_get(&caller_pool, pi)
+                    if vec_get(&active_end, pr) < 0 { picked = pr  break }
+                    pi = pi + 1
+                }
             }
         }
         if picked < 0 {
@@ -220,10 +235,23 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
                 used_callee_mask = used_callee_mask | (1 << picked)
             }
         } else {
-            // Textbook spill-weight eviction: if vr is hotter than the coldest active callee-saved vreg, evict it!
+            // Spill-weight eviction: search caller_pool (if non-call-crossing) and callee_pool
+            // to evict the coldest active vreg when vr is hotter!
             let my_w = vec_get(&weight, vr)
             let mut best_r = -1
             let mut min_w = my_w
+            if vec_get(&cross, vr) == 0 {
+                let mut pi = 0
+                while pi < vec_len(&caller_pool) {
+                    let pr = vec_get(&caller_pool, pi)
+                    let av = vec_get(&active_vreg, pr)
+                    if av >= 0 && vec_get(&weight, av) < min_w {
+                        min_w = vec_get(&weight, av)
+                        best_r = pr
+                    }
+                    pi = pi + 1
+                }
+            }
             let mut pi = 0
             while pi < vec_len(&callee_pool) {
                 let pr = vec_get(&callee_pool, pi)

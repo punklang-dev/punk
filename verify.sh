@@ -21,6 +21,8 @@ echo "=== punk Master Verification Suite (100% self-hosted) ==="
 ./punk selfhost/punk_fuzz.pnk
 ./punk selfhost/punk_core_check.pnk
 ./punk selfhost/punk_ext.pnk
+./punk selfhost/punk_ir_verify.pnk
+./punk check selfhost/punk_ir_verify.pnk
 ./examples/diff_test.sh
 
 # Fixed-point self-hosting verification
@@ -29,4 +31,4 @@ cmp ./punkc /tmp/punkc_fp
 rm -f /tmp/punkc_fp /tmp/rv32 /tmp/a64b /tmp/wasm /tmp/pe32 /tmp/maco /tmp/uf2b /tmp/thmb /tmp/fz1 /tmp/t65 /tmp/fpu
 
 echo ""
-echo "=== ALL 19 SUITES + DIFFERENTIAL TEST + FIXED POINT PASSED! ==="
+echo "=== ALL 20 SUITES + CHECK + DIFFERENTIAL TEST + FIXED POINT PASSED! ==="

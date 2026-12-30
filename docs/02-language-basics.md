@@ -40,10 +40,10 @@ The primary numeric type in `punk` is the 64-bit signed integer **`i64`**. Boole
 | Arithmetic | `+`, `-`, `*`, `/`, `%` | `let rem = 17 % 5` |
 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` | `if x >= 10 { ... }` |
 | Logical | `&&`, `||`, `!` | `if a > 0 && !done { ... }` |
-| Bitwise | `&`, `|`, `^`, `<<`, `>>` | `let rgb = (r << 16) | (g << 8) | b` |
-| Compound Assign | `+=`, `-=`, `*=`, `/=` | `total += item` |
+| Bitwise | `&`, `|`, `^`, `~`, `<<`, `>>` | `let mask = ~flags & 255` |
+| Compound Assign | `+=`, `-=`, `*=`, `/=`, `&=`, `|=`, `^=` | `total += item` · `counts[i] += 1` |
 
-> **Note on array elements:** Compound assignment (`+=`) applies to local variables. For vector elements, write the explicit form: `counts[i] = counts[i] + 1`.
+> **Since `punk 0.6.0`:** Both local variables and indexed vector elements (`arr[i] += expr`, `arr[i] -= expr`, `arr[i] *= expr`, `arr[i] &= expr`, `arr[i] |= expr`, `arr[i] ^= expr`) support compound assignment natively!
 
 ---
 
@@ -107,15 +107,17 @@ while i < 20 {
 
 ### `for` Loops
 
-Use `for i in 0..n` for zero-based counted loops (where `n` is a literal or variable):
+Use `for i in 0..n` for zero-based counted loops (where `n` is a literal or variable). Both `continue` (properly advancing the loop variable) and `break` work seamlessly:
 
 ```punk
-let limit = 5
-let mut sum = 0
+let limit = 10
+let mut odd_sum = 0
 for i in 0..limit {
-    sum += i
+    if i % 2 == 0 { continue }
+    if i > 7 { break }
+    odd_sum += i
 }
-println("Sum 0..4 = {}", sum) // 10
+println("Odd sum 1..7 = {}", odd_sum) // 16
 ```
 
 > **Tip:** When iterating from a non-zero start or a complex expression like `a + b`, use a `while` loop (`let mut i = start; while i < a + b { ...; i += 1 }`).

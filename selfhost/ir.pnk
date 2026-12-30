@@ -29,16 +29,27 @@ const IR_LT            = 22  // dst = (vreg(a) <  vreg(b))
 const IR_LE            = 23  // dst = (vreg(a) <= vreg(b))
 const IR_GT            = 24  // dst = (vreg(a) >  vreg(b))
 const IR_GE            = 25  // dst = (vreg(a) >= vreg(b))
+const IR_BNOT          = 26  // dst = ~vreg(a)
+const IR_DIV_IMM       = 27  // dst = vreg(a) / imm(b)
+const IR_MOD_IMM       = 28  // dst = vreg(a) % imm(b)
+const IR_OR_IMM        = 29  // dst = vreg(a) | imm(b)
 const IR_LABEL         = 30  // label a
 const IR_JMP           = 31  // jmp label a
 const IR_JZ            = 32  // if vreg(a) == 0 jmp label b
 const IR_JNZ           = 33  // if vreg(a) != 0 jmp label b
 const IR_JCC           = 34  // dst = label*16 + cc; if vreg(a) <cc> vreg(b) jmp label
 const IR_JCC_IMM       = 35  // dst = label*16 + cc; if vreg(a) <cc> imm(b) jmp label
+const IR_XOR_IMM       = 36  // dst = vreg(a) ^ imm(b)
 const IR_ARG           = 40  // arg[b] = vreg(a)
 const IR_CALL          = 41  // dst = call fn_hash(a) with b args
 const IR_RET           = 42  // return vreg(a) (-1 => 0)
 const IR_PARAM         = 43  // dst = incoming param index a (0..5)
+const IR_TAILCALL      = 44  // tail call fn_hash(a) with b args (no stack growth!)
+const IR_MIN           = 45  // dst = min(vreg(a), vreg(b)) (branchless cmovl)
+const IR_MAX           = 46  // dst = max(vreg(a), vreg(b)) (branchless cmovg)
+const IR_POPCNT        = 47  // dst = popcnt(vreg(a)) (hardware popcntq)
+const IR_PRINTLN_I64   = 48  // println("{}", vreg(a))
+const IR_PRINT_I64     = 49  // print("{}", vreg(a))
 const IR_VLOAD         = 50  // dst = vec_ref(a)[vreg(b)] (bounds checked)
 const IR_VSTORE        = 51  // vec_ref(dst)[vreg(a)] = vreg(b) (bounds checked)
 const IR_VPTR          = 52  // dst = *(i64*)(vreg(a) + 0)
@@ -90,7 +101,7 @@ fn ir_new_label(meta: &mut VecI64) -> i64 {
     return l
 }
 
-// Variable table for IR lowering: flat pairs [hash, vreg, is_ref] (stride 3)
+// Variable table for IR lowering: flat triples [hash, vreg, is_ref] (stride 3)
 fn ir_find_var(ivars: &VecI64, h: i64) -> i64 {
     let mut i = vec_len(ivars) - 3
     while i >= 0 {
@@ -104,6 +115,25 @@ fn ir_def_var(ivars: &mut VecI64, h: i64, vreg: i64, is_ref: i64) -> void {
     vec_push(ivars, h)
     vec_push(ivars, vreg)
     vec_push(ivars, is_ref)
+}
+
+// Helper: parse a `&v` or `&mut v` reference argument pointing to an existing VecI64 ref param
+fn ir_lower_ref_arg(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64) -> i64 {
+    skip_ws(src, st)
+    let p = vec_get(st, 0)
+    let n = vec_get(st, 1)
+    if p < n && vec_get(src, p) == 38 {
+        vec_set(st, 0, p + 1)
+        let sv = vec_get(st, 0)
+        if read_hash(src, st) != hash_mut() { vec_set(st, 0, sv) }
+    }
+    let vh = read_hash(src, st)
+    let vidx = ir_find_var(ivars, vh)
+    if vidx < 0 || vec_get(ivars, vidx + 2) != 1 {
+        vec_set(meta, 2, 1)
+        return -1
+    }
+    return vec_get(ivars, vidx + 1)
 }
 
 // Expression lowering: returns vreg holding result (or -1 on fail)
@@ -138,7 +168,17 @@ fn ir_lower_pri(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64
         return dst
     }
 
-    // Unary '!'
+    // Unary '~' (bitwise NOT)
+    if ch == 126 {
+        vec_set(st, 0, p + 1)
+        let v = ir_lower_pri(src, st, ivars, meta, ir)
+        if vec_get(meta, 2) != 0 { return -1 }
+        let dst = ir_new_vreg(meta)
+        ir_emit(ir, IR_BNOT, dst, v, 0)
+        return dst
+    }
+
+    // Unary '!' (logical NOT)
     if ch == 33 {
         vec_set(st, 0, p + 1)
         let v = ir_lower_pri(src, st, ivars, meta, ir)
@@ -152,7 +192,6 @@ fn ir_lower_pri(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64
     if is_digit(ch) {
         let mut val = 0
         let mut i = p
-        // Reject hex/float literals cleanly via fallback
         if ch == 48 && i + 1 < n && (vec_get(src, i + 1) == 120 || vec_get(src, i + 1) == 88) {
             vec_set(meta, 2, 1)
             return -1
@@ -171,7 +210,7 @@ fn ir_lower_pri(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64
         return dst
     }
 
-    // Identifier: true, false, const, var, var[idx], or fn(args...)
+    // Identifier: true, false, const, var, var[idx], builtins, or fn(args...)
     if is_alpha(ch) {
         let h = read_hash(src, st)
         if h == hash_true() {
@@ -187,18 +226,92 @@ fn ir_lower_pri(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64
         skip_ws(src, st)
         let np = vec_get(st, 0)
 
-        // Function call: f(arg0, arg1, ...)
+        // Function / builtin call
         if np < n && vec_get(src, np) == 40 {
-            // Reject built-in runtime/OS/vec/f64 calls (except argc and user functions)
+            // Native IR intrinsics: min, max, popcnt, vec_len, vec_get, vec_set
+            if h == hash_min() || h == hash_max() {
+                vec_set(st, 0, np + 1)
+                let a = ir_lower_or(src, st, ivars, meta, ir)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 44 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                let b = ir_lower_or(src, st, ivars, meta, ir)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 41 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                if vec_get(meta, 2) != 0 { return -1 }
+                let dst = ir_new_vreg(meta)
+                if h == hash_min() { ir_emit(ir, IR_MIN, dst, a, b) }
+                else { ir_emit(ir, IR_MAX, dst, a, b) }
+                return dst
+            }
+            if h == hash_popcnt() {
+                vec_set(st, 0, np + 1)
+                let a = ir_lower_or(src, st, ivars, meta, ir)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 41 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                if vec_get(meta, 2) != 0 { return -1 }
+                let dst = ir_new_vreg(meta)
+                ir_emit(ir, IR_POPCNT, dst, a, 0)
+                return dst
+            }
+            if h == hash_vec_len() {
+                vec_set(st, 0, np + 1)
+                let vr = ir_lower_ref_arg(src, st, ivars, meta)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 41 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                if vec_get(meta, 2) != 0 { return -1 }
+                let dst = ir_new_vreg(meta)
+                ir_emit(ir, IR_VLEN, dst, vr, 0)
+                return dst
+            }
+            if h == hash_vec_get() {
+                vec_set(st, 0, np + 1)
+                let vr = ir_lower_ref_arg(src, st, ivars, meta)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 44 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                let idx_v = ir_lower_or(src, st, ivars, meta, ir)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 41 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                if vec_get(meta, 2) != 0 { return -1 }
+                let dst = ir_new_vreg(meta)
+                ir_emit(ir, IR_VLOAD, dst, vr, idx_v)
+                return dst
+            }
+            if h == hash_vec_set() {
+                vec_set(st, 0, np + 1)
+                let vr = ir_lower_ref_arg(src, st, ivars, meta)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 44 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                let idx_v = ir_lower_or(src, st, ivars, meta, ir)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 44 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                let val_v = ir_lower_or(src, st, ivars, meta, ir)
+                skip_ws(src, st)
+                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 41 { vec_set(meta, 2, 1) return -1 }
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                if vec_get(meta, 2) != 0 { return -1 }
+                ir_emit(ir, IR_VSTORE, vr, idx_v, val_v)
+                let dst = ir_new_vreg(meta)
+                ir_emit(ir, IR_CONST, dst, 0, 0)
+                return dst
+            }
+
+            // Reject stateful/alloc/OS/f64 runtime builtins -> handled cleanly by direct emitter
             if h == hash_vec_new() || h == hash_vec_filled() || h == hash_vec_push() ||
-               h == hash_vec_len() || h == hash_vec_get() || h == hash_vec_set() ||
                h == hash_vec_pop() || h == hash_vec_clear() || h == hash_vec_free() ||
                h == hash_print() || h == hash_println() || h == hash_assert() ||
-               h == hash_time_ms() || h == hash_sleep_ms() || h == hash_popcnt() ||
-               h == hash_min() || h == hash_max() {
+               h == hash_time_ms() || h == hash_sleep_ms() {
                 vec_set(meta, 2, 1)
                 return -1
             }
+
             vec_set(st, 0, np + 1)
             let mut arg_vregs = vec_new()
             while vec_get(st, 0) < n {
@@ -208,14 +321,15 @@ fn ir_lower_pri(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64
                     vec_set(st, 0, vec_get(st, 0) + 1)
                     break
                 }
-                // Reject &mut / & borrows in IR call args for now (handled by direct emitter)
                 if vec_get(src, vec_get(st, 0)) == 38 {
-                    vec_set(meta, 2, 1)
-                    return -1
+                    let rv = ir_lower_ref_arg(src, st, ivars, meta)
+                    if vec_get(meta, 2) != 0 { return -1 }
+                    vec_push(&mut arg_vregs, rv)
+                } else {
+                    let av = ir_lower_or(src, st, ivars, meta, ir)
+                    if vec_get(meta, 2) != 0 { return -1 }
+                    vec_push(&mut arg_vregs, av)
                 }
-                let av = ir_lower_or(src, st, ivars, meta, ir)
-                if vec_get(meta, 2) != 0 { return -1 }
-                vec_push(&mut arg_vregs, av)
                 skip_ws(src, st)
                 if vec_get(st, 0) < n && vec_get(src, vec_get(st, 0)) == 44 {
                     vec_set(st, 0, vec_get(st, 0) + 1)
@@ -233,7 +347,7 @@ fn ir_lower_pri(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64
             return dst
         }
 
-        // Reject struct field access (`.`); `{` after a variable starts an `if`/`while` block!
+        // Reject struct field access (`.`)
         if np < n && vec_get(src, np) == 46 {
             vec_set(meta, 2, 1)
             return -1
@@ -446,6 +560,34 @@ fn ir_lower_if(src: &VecI64, st: &mut VecI64, ivars: &mut VecI64, meta: &mut Vec
     }
 }
 
+// Lower simple `println("{}", expr)` or `print("{}", expr)` directly to IR
+fn ir_lower_simple_print(src: &VecI64, st: &mut VecI64, ivars: &VecI64, meta: &mut VecI64, ir: &mut VecI64, is_ln: i64) -> void {
+    let n = vec_get(st, 1)
+    skip_ws(src, st)
+    let p = vec_get(st, 0)
+    if p + 6 >= n || vec_get(src, p) != 40 { vec_set(meta, 2, 1) return }
+    vec_set(st, 0, p + 1)
+    skip_ws(src, st)
+    let sp = vec_get(st, 0)
+    // Expect exact format string `"{}"`
+    if sp + 4 >= n || vec_get(src, sp) != 34 || vec_get(src, sp + 1) != 123 ||
+       vec_get(src, sp + 2) != 125 || vec_get(src, sp + 3) != 34 {
+        vec_set(meta, 2, 1)
+        return
+    }
+    vec_set(st, 0, sp + 4)
+    skip_ws(src, st)
+    if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 44 { vec_set(meta, 2, 1) return }
+    vec_set(st, 0, vec_get(st, 0) + 1)
+    let val = ir_lower_or(src, st, ivars, meta, ir)
+    if vec_get(meta, 2) != 0 { return }
+    skip_ws(src, st)
+    if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 41 { vec_set(meta, 2, 1) return }
+    vec_set(st, 0, vec_get(st, 0) + 1)
+    if is_ln == 1 { ir_emit(ir, IR_PRINTLN_I64, -1, val, 0) }
+    else { ir_emit(ir, IR_PRINT_I64, -1, val, 0) }
+}
+
 fn ir_lower_block(src: &VecI64, st: &mut VecI64, ivars: &mut VecI64, meta: &mut VecI64, ir: &mut VecI64) -> void {
     let vbase = vec_len(ivars)
     let n = vec_get(st, 1)
@@ -567,7 +709,11 @@ fn ir_lower_block(src: &VecI64, st: &mut VecI64, ivars: &mut VecI64, meta: &mut 
             let cl = vec_get(meta, 4)
             if cl < 0 { vec_set(meta, 2, 1) break }
             ir_emit(ir, IR_JMP, -1, cl, 0)
-        } else if kw == hash_print() || kw == hash_println() || kw == hash_match() || kw == hash_unsafe() {
+        } else if kw == hash_println() {
+            ir_lower_simple_print(src, st, ivars, meta, ir, 1)
+        } else if kw == hash_print() {
+            ir_lower_simple_print(src, st, ivars, meta, ir, 0)
+        } else if kw == hash_match() || kw == hash_unsafe() {
             vec_set(meta, 2, 1)
             break
         } else {
@@ -576,7 +722,7 @@ fn ir_lower_block(src: &VecI64, st: &mut VecI64, ivars: &mut VecI64, meta: &mut 
             let mut p2 = 0
             if p + 1 < n { p2 = vec_get(src, p + 1) }
             if p < n && vec_get(src, p) == 91 {
-                // arr[idx] = expr
+                // arr[idx] = expr  OR  arr[idx] += / -= / *= / &= / |= / ^= expr
                 let vidx = ir_find_var(ivars, kw)
                 if vidx < 0 || vec_get(ivars, vidx + 2) != 1 { vec_set(meta, 2, 1) break }
                 let arr_r = vec_get(ivars, vidx + 1)
@@ -587,11 +733,36 @@ fn ir_lower_block(src: &VecI64, st: &mut VecI64, ivars: &mut VecI64, meta: &mut 
                 if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 93 { vec_set(meta, 2, 1) break }
                 vec_set(st, 0, vec_get(st, 0) + 1)
                 skip_ws(src, st)
-                if vec_get(st, 0) >= n || vec_get(src, vec_get(st, 0)) != 61 { vec_set(meta, 2, 1) break }
-                vec_set(st, 0, vec_get(st, 0) + 1)
-                let val_r = ir_lower_or(src, st, ivars, meta, ir)
-                if vec_get(meta, 2) != 0 { break }
-                ir_emit(ir, IR_VSTORE, arr_r, idx_r, val_r)
+                let ap = vec_get(st, 0)
+                let mut ap2 = 0
+                if ap + 1 < n { ap2 = vec_get(src, ap + 1) }
+                if ap < n && vec_get(src, ap) == 61 && ap2 != 61 {
+                    vec_set(st, 0, ap + 1)
+                    let val_r = ir_lower_or(src, st, ivars, meta, ir)
+                    if vec_get(meta, 2) != 0 { break }
+                    ir_emit(ir, IR_VSTORE, arr_r, idx_r, val_r)
+                } else if ap + 1 < n && ap2 == 61 &&
+                          (vec_get(src, ap) == 43 || vec_get(src, ap) == 45 || vec_get(src, ap) == 42 ||
+                           vec_get(src, ap) == 38 || vec_get(src, ap) == 124 || vec_get(src, ap) == 94) {
+                    let cop = vec_get(src, ap)
+                    vec_set(st, 0, ap + 2)
+                    let rhs_r = ir_lower_or(src, st, ivars, meta, ir)
+                    if vec_get(meta, 2) != 0 { break }
+                    let cur_r = ir_new_vreg(meta)
+                    ir_emit(ir, IR_VLOAD, cur_r, arr_r, idx_r)
+                    let res_r = ir_new_vreg(meta)
+                    let mut op = IR_ADD
+                    if cop == 45 { op = IR_SUB }
+                    else if cop == 42 { op = IR_MUL }
+                    else if cop == 38 { op = IR_AND }
+                    else if cop == 124 { op = IR_OR }
+                    else if cop == 94 { op = IR_XOR }
+                    ir_emit(ir, op, res_r, cur_r, rhs_r)
+                    ir_emit(ir, IR_VSTORE, arr_r, idx_r, res_r)
+                } else {
+                    vec_set(meta, 2, 1)
+                    break
+                }
             } else if p < n && vec_get(src, p) == 61 && p2 != 61 {
                 // v = expr
                 let vidx = ir_find_var(ivars, kw)
@@ -617,7 +788,6 @@ fn ir_lower_block(src: &VecI64, st: &mut VecI64, ivars: &mut VecI64, meta: &mut 
                 else if cop == 94 { op = IR_XOR }
                 ir_emit(ir, op, vr, vr, rhs)
             } else {
-                // Expression statement (e.g. void call)
                 vec_set(st, 0, saved)
                 let _ev = ir_lower_or(src, st, ivars, meta, ir)
             }

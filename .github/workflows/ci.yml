@@ -9,18 +9,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run 19 self-hosted suites + differential test + fixed-point bootstrap
-        run: ./verify.sh
-      - name: Parallel multi-core module compilation
-        run: ./examples/verify_par.sh
-      - name: Reproducible build verification
+      - name: Verify zero-dependency static compiler binary
         run: |
-          ./punk examples/verify_all.pnk /tmp/ci_a
-          ./punk examples/verify_all.pnk /tmp/ci_b
+          ./punk --version
+          ldd ./punk 2>&1 | grep -qiE "not a dynamic executable|statically linked"
+      - name: Run 20 self-hosted suites + punk check + differential test + fixed-point bootstrap
+        run: ./verify.sh
+      - name: Parallel multi-core compilation check
+        run: |
+          ls selfhost/punk_*.pnk | xargs -P 4 -I{} sh -c './punkc "$1" "/tmp/ci_$(basename "$1" .pnk)" && rm -f "/tmp/ci_$(basename "$1" .pnk)"' _ {}
+      - name: Reproducible build verification (byte-for-byte)
+        run: |
+          ./punkc examples/verify_all.pnk /tmp/ci_a
+          ./punkc examples/verify_all.pnk /tmp/ci_b
           cmp /tmp/ci_a /tmp/ci_b
-          rm -f /tmp/ci_a /tmp/ci_b
+          ./punkc selfhost/punk_ir_verify.pnk /tmp/ci_ir_a
+          ./punkc selfhost/punk_ir_verify.pnk /tmp/ci_ir_b
+          cmp /tmp/ci_ir_a /tmp/ci_ir_b
+          rm -f /tmp/ci_a /tmp/ci_b /tmp/ci_ir_a /tmp/ci_ir_b
       - name: Live stdio LSP JSON-RPC 2.0 handshake test
         run: |
-          ./punk selfhost/punk_lsp_stdio.pnk /tmp/punk_lsp
+          ./punkc selfhost/punk_lsp_stdio.pnk /tmp/punk_lsp
           printf 'Content-Length: 46\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize"}Content-Length: 44\r\n\r\n{"jsonrpc":"2.0","id":2,"method":"shutdown"}' | /tmp/punk_lsp | grep -q '"punk-lsp"'
           rm -f /tmp/punk_lsp

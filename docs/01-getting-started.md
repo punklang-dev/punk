@@ -21,7 +21,7 @@ cd punk
 
 You should see:
 ```text
-punk 0.5.0
+punk 0.6.0 (100% self-hosted 4-phase optimizing x86-64 compiler, 0 LLVM, 0 libc, 0 GC)
 ```
 
 ---
@@ -79,12 +79,13 @@ Your binary is **~1.4 KB**, completely static, and talks directly to the Linux k
 
 | Command | Description |
 |---|---|
+| `./punk check file.pnk` | Validate syntax, types, arity, and ownership/borrow rules without emitting a binary. |
 | `./punk file.pnk` | Compile to a temporary ELF64 binary and run immediately. |
 | `./punk file.pnk out_bin` | Compile `file.pnk` into standalone ELF64 executable `out_bin`. |
 | `./punkc file.pnk out_bin` | Direct self-hosted compiler invocation (positional `<input> <output>`). |
 | `./punk build` | Build a project defined by a `punk.toml` manifest in the current directory. |
 | `./punk --version` | Print the compiler version. |
-| `./verify.sh` | Run the full 19-suite compiler test suite, differential test vs `gcc -O3`, and 3-stage self-hosting fixed-point proof. |
+| `./verify.sh` | Run all 20 compiler test suites, `punk check`, differential test vs `gcc -O3`, and 3-stage self-hosting fixed-point proof. |
 
 ---
 

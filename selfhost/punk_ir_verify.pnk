@@ -1,0 +1,130 @@
+// ============================================================================
+// punk 0.6.0 — Comprehensive IR Optimizer & Language Verification Suite
+// Tests: ConstFold, Signed Div-Pow2, CSE, LICM, Unit/Strided BCE, SSE2 Vec,
+//        11-reg Linear Scan + 18-var spill stress, 500k-deep TCO, ShrinkWrap,
+//        ~bnot, arr[i] +=/-=/*=/^=, for+continue+break, min/max/popcnt
+// ============================================================================
+
+fn test_tail_sum(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    return test_tail_sum(n - 1, acc + n)
+}
+
+fn test_gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { return a }
+    return test_gcd(b, a % b)
+}
+
+fn test_cse_and_math(x: i64, y: i64) -> i64 {
+    let a = (x + y) * 3
+    let b = (y + x) * 3
+    let c = (-17) / 4
+    let d = (-16) / 4
+    let e = 17 / 4
+    let f = ~5
+    let g = min(x, y) + max(x, y)
+    let h = popcnt(255)
+    return a + b + c + d + e + f + g + h
+}
+
+fn test_spill_pressure(k: i64) -> i64 {
+    let v0 = k + 1
+    let v1 = k + 2
+    let v2 = k + 3
+    let v3 = k + 4
+    let v4 = k + 5
+    let v5 = k + 6
+    let v6 = k + 7
+    let v7 = k + 8
+    let v8 = k + 9
+    let v9 = k + 10
+    let v10 = k + 11
+    let v11 = k + 12
+    let v12 = k + 13
+    let v13 = k + 14
+    let v14 = k + 15
+    let v15 = k + 16
+    let v16 = k + 17
+    let v17 = k + 18
+    return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17
+}
+
+fn test_vec_opt(a: &mut VecI64, n: i64, base: i64) -> i64 {
+    // 1. Constant fill (SSE2/ERMS)
+    let mut i = 0
+    while i < n { a[i] = 7  i += 1 }
+    let mut s0 = 0
+    let mut j = 0
+    while j < n { s0 += a[j]  j += 1 }
+
+    // 2. Linear fill (SSE2 8x unrolled) + sum reduction (SSE2 4-acc)
+    for k in 0..n { a[k] = base + k }
+    let mut s1 = 0
+    for k in 0..n { s1 += a[k] }
+
+    // 3. Compound index assignment + strided BCE loop (stride 3)
+    let mut m = 0
+    while m < n {
+        a[m] += 10
+        m += 3
+    }
+    let mut s2 = 0
+    for k in 0..n { s2 += a[k] }
+
+    return s0 + s1 + s2
+}
+
+fn test_for_continue_break(n: i64) -> i64 {
+    let mut sum = 0
+    for i in 0..n {
+        if i % 2 == 0 { continue }
+        if i > 15 { break }
+        sum += i
+    }
+    return sum
+}
+
+fn main() -> i64 {
+    // 1. 500,000-deep tail recursion (proves true O(1)-stack TCO!)
+    let t = test_tail_sum(500000, 0)
+    assert(t == 125000250000)
+
+    // 2. Shrink-wrapped recursive GCD
+    assert(test_gcd(1071, 462) == 21)
+
+    // 3. CSE, signed pow2 div, bitwise ~, cmov min/max, popcnt
+    // x=10, y=4 -> a=42, b=42, c=-4, d=-4, e=4, f=-6, g=14, h=8 => 96
+    assert(test_cse_and_math(10, 4) == 96)
+
+    // 4. 18-var simultaneous spill stress
+    // k=10 -> 18*10 + (1..18 sum = 171) = 351
+    assert(test_spill_pressure(10) == 351)
+
+    // 5. LICM + Unit/Strided BCE + SSE2 Vec + arr[i] +=
+    // n=100, base=5: s0 = 700; s1 = 100*5 + 4950 = 5450;
+    // m=0,3,6,...,99 (34 elements += 10 -> +340) => s2 = 5790; total = 11940
+    let mut arr = vec_filled(100, 0)
+    assert(test_vec_opt(&mut arr, 100, 5) == 11940)
+
+    // 6. Compound index ops directly in main()
+    arr[0] = 20
+    arr[0] += 5
+    arr[0] -= 3
+    arr[0] *= 2
+    arr[0] ^= 4
+    // ((20 + 5 - 3) * 2) ^ 4 = 44 ^ 4 = 40
+    assert(arr[0] == 40)
+
+    // 7. for + continue + break (odd numbers 1+3+5+7+9+11+13+15 = 64)
+    assert(test_for_continue_break(100) == 64)
+    let mut msum = 0
+    for j in 0..50 {
+        if j % 2 == 0 { continue }
+        if j > 15 { break }
+        msum += j
+    }
+    assert(msum == 64)
+
+    println("IR OPTIMIZER & 0.6.0 VERIFIER PASSED (7/7 SUITES, 500K TCO OK)!")
+    return 0
+}

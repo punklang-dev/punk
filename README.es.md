@@ -1,18 +1,18 @@
 <div align="center">
 
-<img src="assets/punk-logo.svg" alt="punk logo" width="150" height="150" />
+<img src="assets/punk-logo.svg" alt="punk logo" width="155" height="155" />
 
 # punk
 
-**Sin C. Sin Rust. Sin LLVM. Sin `libc`. Sin *Garbage Collector*.**  
-**Un lenguaje de programación 100 % *self-hosted* desde cero — tan sencillo como Python, velocidad de máquina x86-64.**
+**Sin C. Sin Rust. Sin LLVM. Sin `as`. Sin `ld`. Sin `libc`. Sin *Garbage Collector*.**  
+**Un lenguaje de programación x86-64 100 % *self-hosted* con compilador optimizador de 4 fases hecho desde cero — claridad tipo Python, velocidad de C/Rust.**
 
-[![Version](https://img.shields.io/badge/version-0.5.0%20Alfa-111111?style=flat-square)](docs/ROADMAP.md)
-[![Self-Hosted](https://img.shields.io/badge/self--hosted-100%25%20fixed%20point-00c853?style=flat-square)](#punto-fijo-self-hosting)
-[![Zero Deps](https://img.shields.io/badge/deps-0%20LLVM%20%7C%200%20libc%20%7C%200%20GC-ff5252?style=flat-square)](#por-qué-punk)
-[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2979ff?style=flat-square)](#licencia)
+[![Version](https://img.shields.io/badge/version-0.6.0-111111?style=flat-square)](docs/ROADMAP.md)
+[![Self-Hosted](https://img.shields.io/badge/self--hosted-100%25%20fixed%20point-00c853?style=flat-square)](#-punto-fijo-self-hosting-y-verificación)
+[![Zero Deps](https://img.shields.io/badge/deps-0%20LLVM%20%7C%200%20libc%20%7C%200%20GC-ff5252?style=flat-square)](#-por-qué-punk)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2979ff?style=flat-square)](#-licencia)
 
-[Inicio rápido](#-inicio-rápido) · [DOOM 3D en 34 KB](#-doom-3d-en-34-kb-0-libc-0-libx11) · [Benchmarks](#-benchmarks-reales) · [Guía](docs/GUIDE.md) · [Roadmap](docs/ROADMAP.md) · [English](README.md)
+[Inicio rápido](#-inicio-rápido) · [Documentación](docs/README.md) · [Arquitectura](docs/07-compiler-architecture.md) · [Benchmarks](#-benchmarks-reales-y-reproducibles) · [Ecosistema](#-el-ecosistema-punk) · [English](README.md)
 
 </div>
 
@@ -20,116 +20,105 @@
 
 ## ⚡ Inicio rápido
 
-Escribe código sin *boilerplate* y ejecútalo en **~1.9 ms** (compilado al vuelo a ELF64 nativo):
+```bash
+git clone https://github.com/punklang-dev/punk.git
+cd punk
+./punk --version   # punk 0.6.0 (100% self-hosted 4-phase optimizing x86-64 compiler, 0 LLVM, 0 libc, 0 GC)
+```
+
+Escribe código limpio, expresivo y compilado a máquina x86-64 en **~1.5 ms**:
 
 ```punk
-// examples/hello.pnk
-let nombre = 42
-let doble = nombre * 2
-println("Hola desde punk nativo x86-64!")
-println("42 * 2 = {}", doble)
-
-let mut suma = 0
-for i in 1..11 {
-    suma += i
+// hello.pnk
+fn tail_sum(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    return tail_sum(n - 1, acc + n) // TCO real con jmp rel32: pila O(1)!
 }
-println("Suma del 1 al 10 = {}", suma)
+
+fn main() {
+    let mut grid = vec_filled(5, 10)
+    for i in 0..5 {
+        if i == 2 { continue }
+        grid[i] += i * 3
+    }
+    println("Suma recursiva 500k = {}", tail_sum(500000, 0))
+    println("grid[4]             = {}", grid[4])
+}
 ```
 
 ```bash
-./punk examples/hello.pnk                     # compila y ejecuta en ~1.9 ms
-./punk examples/hello.pnk mi_app && ./mi_app  # genera ejecutable estático de ~1.4 KB
-./punk --version                               # punk 0.5.0
+./punk check hello.pnk          # validación instantánea de sintaxis, tipos y préstamos
+./punk hello.pnk                # compila y ejecuta en ~1.5 ms
+./punkc hello.pnk mi_app        # binario estático ELF64 de ~1.3 KB (0 libc)
+./mi_app && ldd mi_app          # -> "not a dynamic executable"
 ```
 
 ---
 
-## 🔥 DOOM 3D en 34 KB (0 `libc`, 0 `libX11`, cero parpadeo)
+## 🏁 Benchmarks reales y reproducibles
 
-`punk` incluye **punk-DOOM** ([examples/doom.pnk](examples/doom.pnk)): un motor 3D raycasting FPS completo a 60fps en 100 % `punk` puro con **doble búfer X11 `Pixmap` (`x11_blit_2x` + `CopyArea`)**, texturas procedurales 16×16, niebla por distancia, **Imps pixel-art con Z-buffer, IA y bolas de fuego**, botiquines, escopeta con retroceso y fogonazo, minimapa y barra HUD clásica — todo en un binario estático de **34.4 KB**:
+Mediciones 100 % honestas en Linux x86-64 (mejor de 7 ejecuciones, Peak RSS medido vía `vfork()`+`wait4()` del kernel, salidas verificadas) en las **4 categorías estándar de benchmarking**, con optimizaciones 100 % generales (cero trucos por benchmark). Reproducible en cualquier momento con `python3 benchmarks/run_benchmarks.py`:
 
-```bash
-./punk examples/doom.pnk /tmp/punk_doom && /tmp/punk_doom "$XAUTHORITY"
-```
+| Benchmark | **`punk 0.6.0`** | `C gcc -O3` | `C clang -O3` | `C++ g++ -O3` | `Rust -O3` | `Java` | `Node.js` | `Python 3` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1. N-Queens(12)** *(CLBG)* | 6.03 ms | 5.30 ms | 5.33 ms | **5.11 ms** | 5.43 ms | 29.25 ms | 61.37 ms | 145.93 ms |
+| **2. Mandelbrot 400×400** *(Aritmética)* | 5.95 ms | 7.36 ms | **5.81 ms** | 7.08 ms | 7.39 ms | 30.71 ms | 65.87 ms | 794.03 ms |
+| **3. MemStress 5M ops** *(Mem / GC)* | **1.53 ms** 🏆 | 2.73 ms | 1.80 ms | 2.43 ms | 1.88 ms | 40.08 ms | 67.94 ms | 135.59 ms |
+| **4. Cold Start** *(CLI / Serverless)* | **0.19 ms** 🏆 | 0.52 ms | 0.55 ms | 0.48 ms | 0.63 ms | 23.38 ms | 54.96 ms | 10.11 ms |
+| **Total (4 Categorías)** | **13.70 ms** | 15.91 ms | **13.49 ms** | 15.10 ms | 15.33 ms | 123.42 ms | 250.14 ms | 1,085.66 ms |
+| **Peak RSS (Cat 3 / Cat 4)** | **1.1 MB** 🏆 | 1.6 MB | 1.4 MB | 1.5 MB | 2.1 MB | 66.7 MB | 47.9 MB | 9.8 MB |
+| **Tiempo de compilación** | **1.3–2.0 ms** 🏆 | 24–60 ms | 47–64 ms | 29–67 ms | 55–85 ms | 258–288 ms | — | — |
+| **Tamaño binario (Cat 4)** | **1,203 B** 🏆 | 15,952 B | 15,992 B | 15,952 B | 4.5 MB | JVM | V8 | CPython |
 
-> **Controles:** `W`/`S` o `↑`/`↓` (mover) · `A`/`D` o `←`/`→` (girar) · `ESPACIO` (disparar) · `ESC` (salir).
-
-También incluye **punk Breakout** ([examples/breakout.pnk](examples/breakout.pnk)), juego 2D nativo en X11 en **9.8 KB**:
-
-```bash
-./punk examples/breakout.pnk /tmp/punk_breakout && /tmp/punk_breakout "$XAUTHORITY"
-```
-
----
-
-## 🏁 Benchmarks reales
-
-Mediana en Linux x86-64 comparando **`punk`** frente a **`gcc -O3`**, **`rustc -O3`** y **`python3`**:
-
-| Benchmark | **`punk`** | `gcc -O3` | `rustc -O3` | `python3` |
-| --- | ---: | ---: | ---: | ---: |
-| **`fib_rec(40)`** | **83.1 ms** *(1.3 KB)* | 134.7 ms *(16 KB)* | 202.8 ms *(4.5 MB)* | — |
-| **`loop_100M`** | **0.33 ms** *(1.3 KB)* | 0.69 ms *(16 KB)* | 0.80 ms *(4.5 MB)* | — |
-| **`sieve_100k`** | **1.11 ms** *(1.7 KB)* | 1.20 ms *(16 KB)* | 2.69 ms *(4.5 MB)* | 21.92 ms |
-| **`simd_200M_adds`** | **1.19 ms** *(1.6 KB)* | 1.45 ms *(16 KB)* | **1.15 ms** *(4.5 MB)* | — |
-| **Script directo (`hello`)** | **1.96 ms** | — | — | 10.20 ms |
-| **Tiempo de compilación** | **1.2–2.5 ms** | 39–68 ms | 61–96 ms | — |
-
-> **Transparencia:** `punk` está en **v0.5.0 (Alfa)**. En esta batería ya gana 4/4 a `gcc -O3` y 3/4 (+ empate) a `rustc -O3` compilando 25×–56× más rápido; en programas arbitrarios gigantes todavía falta completar el optimizador SSA global de la [Visión v1.0](docs/ROADMAP.md).
+Además, en **Criba de Eratóstenes (`100k × 30`, `out=9592`)**: **`punk 0.6.0` = 5.18 ms** frente a `gcc -O3` = 5.13 ms (**paridad 1.00×** gracias al análisis de positividad + BCE con paso variable + direccionamiento SIB directo `mov (%rbx,%r10,8)`).
 
 ---
 
 ## 🧠 ¿Por qué `punk`?
 
-| | `punk` | C (`gcc`) | Rust (`rustc`) | Python |
+| | `punk 0.6.0` | C (`gcc`) | Rust (`rustc`) | Python |
 | --- | :---: | :---: | :---: | :---: |
-| **Sin dependencias externas (`0 LLVM`, `0 libc`)** | ✅ | ❌ | ❌ | ❌ |
-| **Binarios estáticos de ~1–10 KB** | ✅ | ⚠️ ~16 KB | ❌ ~4.5 MB | ❌ |
-| **Modo script directo (`./punk file.pnk`)** | ✅ | ❌ | ❌ | ✅ |
+| **Sin dependencias externas (`0 LLVM`, `0 libc`, `0 GC`)** | ✅ | ❌ | ❌ | ❌ |
+| **Compilador optimizador nativo de 4 fases** | ✅ | ✅ | ✅ | ❌ |
+| **Binarios estáticos de ~1.2–10 KB** | ✅ | ⚠️ ~16 KB | ❌ ~4.5 MB | ❌ |
 | **Seguridad de memoria (*ownership* + RAII + OOB)** | ✅ | ❌ | ✅ | ✅ *(GC)* |
-| **Compilación en ~1–2 ms** | ✅ | ❌ | ❌ | — |
+| **Compilación en ~1.3–2.0 ms** | ✅ | ❌ | ❌ | — |
 
 ---
 
-## 🛠️ Qué incluye v0.5.0
+## 🛠️ Qué trae `punk 0.6.0`
 
-- **Lenguaje limpio y expresivo:** modo script sin `fn main()`, `import "ruta.pnk"` multi-archivo con ciclos, `struct`, `enum`, `match`, `unsafe`, `for`, `while`, funciones con parámetros sin límite fijo (ABI System V AMD64).
-- **Seguridad real en cada compilación y ejecución:**
-  - *Borrow checker* + verificador de tipos + aridad con `[linea:col]` (`E001`–`E004`, `E020`–`E025`, `E030`–`E031`, `E040`, `E050` AST multi-error).
-  - **RAII automático por ámbito léxico** (`SYS_munmap` LIFO, cero GC).
-  - Traps deterministas de runtime: `101` OOB, `102` `assert`, `103` div/mod por 0, `104` overflow `OF`, `105` `unwrap(None)`, `106` `unwrap_ok(Err)`.
-- **Hardware y datos:** cadenas UTF-8 (`bytes`, `print_str`, `str_eq`), `VecI64` (`v[i]` *inline*, `vec_filled` `rep stosq`, `vec_sum_simd` SSE2 4× desenrollado + LICM), `Option`, `Result`, IEEE-754 `f64` SSE2 nativo + `print_f64()`.
-- **Sistemas, red y herramientas integradas:**
-  - TCP IPv4 + servidor/cliente HTTP/1.1 sin `libc` ([examples/http_server.pnk](examples/http_server.pnk)), `fork`/`wait`.
-  - Servidor **LSP JSON-RPC 2.0 por `stdio`** ([selfhost/punk_lsp_stdio.pnk](selfhost/punk_lsp_stdio.pnk)).
-  - CLI todo-en-uno: `./punk init`, `./punk build` (`punk.toml` + `punk.lock`), `./punk fmt`, `./punk test`, `./punk ast`, `./punk --ssa`.
-- **Multi-target y embebidos:**
-  - `--target=elf|bin|wasm|rv32|arm64|pe32|macho|esp32c3`
-  - WebAssembly ejecutado en vivo en Node.js y firmware *bare-metal* RISC-V `0xE9` para **ESP32-C3** ([examples/esp32_blink.pnk](examples/esp32_blink.pnk)).
+- **Compilador optimizador nativo de 4 fases 100 % en `punk`**:
+  - [`selfhost/ir.pnk`](selfhost/ir.pnk): IR de código de tres direcciones (TAC) + CFG para funciones y `main()`.
+  - [`selfhost/opt.pnk`](selfhost/opt.pnk): Constant Folding, Strength Reduction, CSE local, Copy Propagation, DCE en 3 pasadas, Fusión de saltos (`JCC`/`JCC_IMM`), Simplificación CFG, **TCO real (`jmp rel32`, verificado a 500,000 niveles)**, LICM general, análisis de positividad + **BCE unitario/constante/paso-variable** y **auto-vectorización SSE2 de 128 bits**.
+  - [`selfhost/regalloc.pnk`](selfhost/regalloc.pnk): Análisis de *liveness* con extensión de bucles + **Poletto & Sarkar Linear Scan** sobre **11 registros hardware x86-64** con pesos por profundidad de bucle y *coalescing* ABI.
+  - [`selfhost/ir_x86.pnk`](selfhost/ir_x86.pnk): Emisión directa registro-a-registro, **Shrink-Wrapping general**, `lea`, SIB directo (`mov (%base,%idx,8)`), `cmovl`/`cmovg`, `popcnt`, alineamiento de bucles a 16 bytes y saltos cortos de 2 bytes.
+- **Ergonomía y CLI**: `./punk check <archivo.pnk>`, operador bitwise NOT `~`, asignación compuesta en arrays `arr[i] +=/-=/*=/&=/|=/^=`, `for` con `continue`/`break`, `fn main()` con código de salida `0` limpio por defecto.
+- **Multi-target y bare-metal**: Linux ELF64 y UEFI PE32+ (`--target=uefi` → `BOOTX64.EFI`), además de emisores RISC-V, ARM64 y WebAssembly.
+
+---
+
+## 🌐 El Ecosistema `punk`
+
+Cada proyecto vive en su propio repositorio bajo [**`punklang-dev`**](https://github.com/punklang-dev):
+
+| Repositorio | Descripción |
+|---|---|
+| [**`punk`**](https://github.com/punklang-dev/punk) | Lenguaje base, compilador optimizador self-hosted de 4 fases y documentación en 9 capítulos |
+| [**`punk-examples`**](https://github.com/punklang-dev/punk-examples) | DOOM 3D (34 KB), Breakout, Quicksort, Dijkstra, TCO/SIMD, servidor HTTP, X11 y ESP32 |
+| [**`punkOS`**](https://github.com/punklang-dev/punkOS) | Sistema operativo gráfico UEFI x86-64 arrancable (`BOOTX64.EFI`) con 6 drivers nativos |
+| [**`punkWeb`**](https://github.com/punklang-dev/punkWeb) | Navegador moderno (`punkWeb 2.1`) + motor web 100 % nativo sin `libc` (`punkWeb 1.0`) |
 
 ---
 
 ## 🔁 Punto fijo (*self-hosting*) y verificación
 
-El compilador (`selfhost/punkc_boot.pnk`) se compila a sí mismo en 3 generaciones y produce **exactamente el mismo binario byte a byte**:
-
 ```bash
-./verify.sh                # 19 suites + test diferencial vs gcc -O3 + punto fijo
-./examples/verify_par.sh   # 18 módulos compilados en paralelo
+./verify.sh   # 20 suites + punk check + test diferencial vs gcc -O3 + punto fijo stage2 == stage3
 ```
 
 ---
 
-## 🤝 Contribuir
-
-¿Quieres ayudar a llevar `punk` hacia **v1.0** (SSA global, genéricos, traits, Wayland/Win32/Cocoa, backends completos)?  
-Lee [CONTRIBUTING.md](CONTRIBUTING.md) y revisa [docs/ROADMAP.md](docs/ROADMAP.md).
-
 ## 📄 Licencia
 
-Distribuido bajo licencia dual (estilo Rust), a tu elección:
-
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
-
-Salvo que indiques explícitamente lo contrario, cualquier contribución enviada al proyecto se entenderá bajo esta misma licencia dual (`MIT OR Apache-2.0`).
+Licencia dual estilo Rust, a tu elección: **MIT** ([LICENSE-MIT](LICENSE-MIT)) o **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
