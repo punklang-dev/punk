@@ -358,6 +358,7 @@ fn emit_ir_x86_64(ir: &VecI64, meta: &VecI64, allow_r12: i64, patches: &mut VecI
         if (total % 16) != 0 { need = need + (16 - (total % 16)) }
         frame_sz = need
         if frame_sz == 0 && spill_bytes > 0 { frame_sz = 16 }
+        if frame_sz == 0 && has_call == 1 && (n_callee % 2) == 0 { frame_sz = 16 }
     }
 
     // Emit minimal prologue: only push rbp / callee-saved regs actually used!
@@ -663,7 +664,7 @@ fn emit_ir_x86_64(ir: &VecI64, meta: &VecI64, allow_r12: i64, patches: &mut VecI
             let ac = vec_len(&call_args)
             x86_emit_call_args(code, &loc, &call_args)
             vec_clear(&mut call_args)
-            if emit_rt_builtin(code, a) == 0 {
+            if emit_rt_builtin(code, a) == 0 && emit_uefi_ext_builtin(code, a) == 0 {
                 emit_u8(code, 232)
                 vec_push(patches, a)
                 vec_push(patches, vec_len(code))
@@ -675,12 +676,17 @@ fn emit_ir_x86_64(ir: &VecI64, meta: &VecI64, allow_r12: i64, patches: &mut VecI
             let ac = vec_len(&call_args)
             x86_emit_call_args(code, &loc, &call_args)
             vec_clear(&mut call_args)
-            x86_emit_teardown(code, callee_mask, frame_sz)
-            emit_u8(code, 233) // jmp rel32 (true O(1)-stack tail call!)
-            vec_push(patches, a)
-            vec_push(patches, vec_len(code))
-            vec_push(patches, ac)
-            emit_i32(code, 0)
+            if emit_rt_builtin(code, a) == 1 || emit_uefi_ext_builtin(code, a) == 1 {
+                x86_emit_teardown(code, callee_mask, frame_sz)
+                emit_u8(code, 195)
+            } else {
+                x86_emit_teardown(code, callee_mask, frame_sz)
+                emit_u8(code, 233) // jmp rel32 (true O(1)-stack tail call!)
+                vec_push(patches, a)
+                vec_push(patches, vec_len(code))
+                vec_push(patches, ac)
+                emit_i32(code, 0)
+            }
         } else if op == IR_PRINTLN_I64 || op == IR_PRINT_I64 {
             ir_load_to(code, &loc, a, 7) // rdi = val
             emit_call_rel(code, 868)     // rt_print_i64
