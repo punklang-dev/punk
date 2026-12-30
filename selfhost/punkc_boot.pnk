@@ -5420,6 +5420,7 @@ import "selfhost/opt.pnk"
 import "selfhost/regalloc.pnk"
 import "selfhost/ir_x86.pnk"
 import "selfhost/ir_arm64.pnk"
+import "selfhost/ir_wasm.pnk"
 import "selfhost/uefi_rt.pnk"
 
 fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mut VecI64, code: &mut VecI64) -> void {
@@ -6119,21 +6120,8 @@ fn build_target_out(out: &mut VecI64, code: &VecI64, target: i64, ret_val: i64, 
         return
     }
     if target == 2 {
-        // Real executable WebAssembly MVP module (.wasm) exporting main() -> i32 returning ret_val!
-        let mut body = vec_new()
-        emit_u8(&mut body, 0)  // 0 locals
-        emit_u8(&mut body, 65) // i32.const
-        emit_sleb128(&mut body, ret_val)
-        emit_u8(&mut body, 11) // end
-        let blen = vec_len(&body)
-        emit_u8(out, 0) emit_u8(out, 97) emit_u8(out, 115) emit_u8(out, 109)
-        emit_u8(out, 1) emit_u8(out, 0) emit_u8(out, 0) emit_u8(out, 0)
-        emit_u8(out, 1) emit_u8(out, 5) emit_u8(out, 1) emit_u8(out, 96) emit_u8(out, 0) emit_u8(out, 1) emit_u8(out, 127)
-        emit_u8(out, 3) emit_u8(out, 2) emit_u8(out, 1) emit_u8(out, 0)
-        emit_u8(out, 7) emit_u8(out, 8) emit_u8(out, 1) emit_u8(out, 4)
-        emit_u8(out, 109) emit_u8(out, 97) emit_u8(out, 105) emit_u8(out, 110) emit_u8(out, 0) emit_u8(out, 0)
-        emit_u8(out, 10) emit_u8(out, blen + 2) emit_u8(out, 1) emit_u8(out, blen)
-        for bi in 0..blen { emit_u8(out, vec_get(&body, bi)) }
+        // Real Native WebAssembly 1.0 Backend (via 4-phase IR + Optimizer!)
+        compile_wasm_module(src, out)
         return
     }
     if target == 3 {
@@ -6721,7 +6709,7 @@ fn main() -> i64 {
 
     let mut fns = vec_new()
     let mut patches = vec_new()
-    if target != 3 && target != 4 && target != 7 {
+    if target != 2 && target != 3 && target != 4 && target != 7 {
         compile_all_fns(&src, &mut st, &mut fns, &mut patches, &mut code)
     }
 

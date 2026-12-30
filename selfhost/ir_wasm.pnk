@@ -1,0 +1,620 @@
+// ============================================================================
+// punk Native Optimizing Compiler — Phase 4C: WebAssembly 1.0 (WASM) Backend
+// Compiles full multi-function optimized punk IR (ir.pnk + opt.pnk) directly
+// into valid, browser-executable WebAssembly 1.0 (.wasm) binary modules!
+// Features:
+//   - All i64 arithmetic, bitwise, shift, comparison, min/max, popcnt ops
+//   - Arbitrary CFG loops/branches via structured nested-block br_table relooper
+//   - Recursion & cross-function calls (every `fn` exported by exact ASCII name)
+//   - Exported 2 MiB linear memory ("memory") + mem_r8/w8/r32/w32/r64/w64 intrinsics
+// ============================================================================
+
+fn wasm_uleb(buf: &mut VecI64, val: i64) -> void {
+    let mut v = val
+    while true {
+        let mut byte = v & 127
+        v = (v >> 7) & 144115188075855871
+        if v != 0 { byte = byte | 128 }
+        vec_push(buf, byte)
+        if v == 0 { break }
+    }
+}
+
+fn wasm_sleb64(buf: &mut VecI64, val: i64) -> void {
+    let mut v = val
+    let mut more = 1
+    while more == 1 {
+        let mut byte = v & 127
+        v = v >> 7
+        if (v == 0 && (byte & 64) == 0) || (v == -1 && (byte & 64) != 0) {
+            more = 0
+        } else {
+            byte = byte | 128
+        }
+        vec_push(buf, byte)
+    }
+}
+
+fn wasm_emit_section(out: &mut VecI64, sec_id: i64, payload: &VecI64) -> void {
+    vec_push(out, sec_id)
+    let plen = vec_len(payload)
+    wasm_uleb(out, plen)
+    let mut i = 0
+    while i < plen {
+        vec_push(out, vec_get(payload, i))
+        i = i + 1
+    }
+}
+
+fn wasm_lget(body: &mut VecI64, idx: i64) -> void {
+    vec_push(body, 32) // local.get
+    wasm_uleb(body, idx)
+}
+
+fn wasm_lset(body: &mut VecI64, idx: i64) -> void {
+    vec_push(body, 33) // local.set
+    wasm_uleb(body, idx)
+}
+
+fn wasm_i64_const(body: &mut VecI64, val: i64) -> void {
+    vec_push(body, 66) // i64.const
+    wasm_sleb64(body, val)
+}
+
+fn wasm_i32_const(body: &mut VecI64, val: i64) -> void {
+    vec_push(body, 65) // i32.const
+    wasm_sleb64(body, val)
+}
+
+// Map punk IR condition code (0=EQ,1=NE,2=LT,3=LE,4=GT,5=GE,6=HS,7=HI) -> WASM i64 comparison opcode
+fn wasm_cc_op(cc: i64) -> i64 {
+    if cc == 0 { return 81 } // i64.eq
+    if cc == 1 { return 82 } // i64.ne
+    if cc == 2 { return 83 } // i64.lt_s
+    if cc == 3 { return 87 } // i64.le_s
+    if cc == 4 { return 85 } // i64.gt_s
+    if cc == 5 { return 89 } // i64.ge_s
+    if cc == 6 { return 90 } // i64.ge_u
+    return 86                // i64.gt_u
+}
+
+fn wasm_find_fn(fn_hashes: &VecI64, h: i64) -> i64 {
+    let n = vec_len(fn_hashes)
+    let mut i = 0
+    while i < n {
+        if vec_get(fn_hashes, i) == h { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// Emit one IR instruction inside WASM function body
+// vreg `v` lives at WASM local `nparams + v`; `$pc` (i32) lives at `pc_loc`
+fn wasm_emit_inst(
+    body: &mut VecI64,
+    op: i64, dst: i64, a: i64, b: i64,
+    nparams: i64, pc_loc: i64, dispatch_depth: i64,
+    lbl_to_bb: &VecI64,
+    fn_hashes: &VecI64,
+    call_args: &mut VecI64
+) -> void {
+    if op == IR_NOP || op == IR_LABEL { return }
+
+    if op == IR_PARAM {
+        wasm_lget(body, a)
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_CONST {
+        wasm_i64_const(body, a)
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_MOV {
+        wasm_lget(body, nparams + a)
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_ADD || op == IR_SUB || op == IR_MUL || op == IR_DIV || op == IR_MOD ||
+       op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_SHL || op == IR_SHR {
+        wasm_lget(body, nparams + a)
+        wasm_lget(body, nparams + b)
+        if op == IR_ADD { vec_push(body, 124) }
+        else if op == IR_SUB { vec_push(body, 125) }
+        else if op == IR_MUL { vec_push(body, 126) }
+        else if op == IR_DIV { vec_push(body, 127) }
+        else if op == IR_MOD { vec_push(body, 129) }
+        else if op == IR_AND { vec_push(body, 131) }
+        else if op == IR_OR  { vec_push(body, 132) }
+        else if op == IR_XOR { vec_push(body, 133) }
+        else if op == IR_SHL { vec_push(body, 134) }
+        else { vec_push(body, 135) }
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_ADD_IMM || op == IR_MUL_IMM || op == IR_DIV_IMM || op == IR_MOD_IMM ||
+       op == IR_SHL_IMM || op == IR_SHR_IMM || op == IR_AND_IMM || op == IR_OR_IMM || op == IR_XOR_IMM {
+        wasm_lget(body, nparams + a)
+        wasm_i64_const(body, b)
+        if op == IR_ADD_IMM { vec_push(body, 124) }
+        else if op == IR_MUL_IMM { vec_push(body, 126) }
+        else if op == IR_DIV_IMM { vec_push(body, 127) }
+        else if op == IR_MOD_IMM { vec_push(body, 129) }
+        else if op == IR_SHL_IMM { vec_push(body, 134) }
+        else if op == IR_SHR_IMM { vec_push(body, 135) }
+        else if op == IR_AND_IMM { vec_push(body, 131) }
+        else if op == IR_OR_IMM  { vec_push(body, 132) }
+        else { vec_push(body, 133) }
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_NEG {
+        wasm_i64_const(body, 0)
+        wasm_lget(body, nparams + a)
+        vec_push(body, 125) // i64.sub
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_BNOT {
+        wasm_lget(body, nparams + a)
+        wasm_i64_const(body, -1)
+        vec_push(body, 133) // i64.xor
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_NOT {
+        wasm_lget(body, nparams + a)
+        vec_push(body, 80)  // i64.eqz -> i32
+        vec_push(body, 173) // i64.extend_i32_u
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_POPCNT {
+        wasm_lget(body, nparams + a)
+        vec_push(body, 123) // i64.popcnt
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_MIN || op == IR_MAX {
+        wasm_lget(body, nparams + a)
+        wasm_lget(body, nparams + b)
+        wasm_lget(body, nparams + a)
+        wasm_lget(body, nparams + b)
+        if op == IR_MIN { vec_push(body, 83) } else { vec_push(body, 85) }
+        vec_push(body, 27) // select
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op >= IR_EQ && op <= IR_GE {
+        wasm_lget(body, nparams + a)
+        wasm_lget(body, nparams + b)
+        vec_push(body, wasm_cc_op(op - IR_EQ))
+        vec_push(body, 173) // i64.extend_i32_u
+        wasm_lset(body, nparams + dst)
+        return
+    }
+    if op == IR_JMP {
+        let tgt = vec_get(lbl_to_bb, a)
+        wasm_i32_const(body, tgt)
+        wasm_lset(body, pc_loc)
+        vec_push(body, 12) // br dispatch_depth
+        wasm_uleb(body, dispatch_depth)
+        return
+    }
+    if op == IR_JZ || op == IR_JNZ {
+        let tgt = vec_get(lbl_to_bb, b)
+        wasm_lget(body, nparams + a)
+        if op == IR_JZ {
+            vec_push(body, 80) // i64.eqz
+        } else {
+            wasm_i64_const(body, 0)
+            vec_push(body, 82) // i64.ne
+        }
+        vec_push(body, 4)  // if (void)
+        vec_push(body, 64)
+        wasm_i32_const(body, tgt)
+        wasm_lset(body, pc_loc)
+        vec_push(body, 12) // br (dispatch_depth + 1)
+        wasm_uleb(body, dispatch_depth + 1)
+        vec_push(body, 11) // end if
+        return
+    }
+    if op == IR_JCC || op == IR_JCC_IMM {
+        let lbl = dst / 16
+        let cc = dst % 16
+        let tgt = vec_get(lbl_to_bb, lbl)
+        wasm_lget(body, nparams + a)
+        if op == IR_JCC { wasm_lget(body, nparams + b) } else { wasm_i64_const(body, b) }
+        vec_push(body, wasm_cc_op(cc))
+        vec_push(body, 4)  // if (void)
+        vec_push(body, 64)
+        wasm_i32_const(body, tgt)
+        wasm_lset(body, pc_loc)
+        vec_push(body, 12) // br (dispatch_depth + 1)
+        wasm_uleb(body, dispatch_depth + 1)
+        vec_push(body, 11) // end if
+        return
+    }
+    if op == IR_ARG {
+        vec_push(call_args, a)
+        return
+    }
+    if op == IR_CALL || op == IR_TAILCALL {
+        let ac = vec_len(call_args)
+        // Built-in WASM linear memory intrinsics:
+        // mem_r8=678372904, mem_w8=678373559, mem_r32=866849203, mem_w32=866935008, mem_r64=866849598, mem_w64=866935403
+        if a == 678372904 || a == 866849203 || a == 866849598 {
+            wasm_lget(body, nparams + vec_get(call_args, 0))
+            vec_push(body, 167) // i32.wrap_i64
+            if a == 678372904 { vec_push(body, 49) vec_push(body, 0) vec_push(body, 0) }       // i64.load8_u align=0
+            else if a == 866849203 { vec_push(body, 53) vec_push(body, 2) vec_push(body, 0) }  // i64.load32_u align=2
+            else { vec_push(body, 41) vec_push(body, 3) vec_push(body, 0) }                    // i64.load align=3
+            vec_clear(call_args)
+            if op == IR_TAILCALL { vec_push(body, 15) }
+            else if dst >= 0 { wasm_lset(body, nparams + dst) }
+            else { vec_push(body, 26) }
+            return
+        }
+        if a == 678373559 || a == 866935008 || a == 866935403 {
+            wasm_lget(body, nparams + vec_get(call_args, 0))
+            vec_push(body, 167) // i32.wrap_i64
+            wasm_lget(body, nparams + vec_get(call_args, 1))
+            if a == 678373559 { vec_push(body, 60) vec_push(body, 0) vec_push(body, 0) }       // i64.store8 (0x3C) align=0
+            else if a == 866935008 { vec_push(body, 62) vec_push(body, 2) vec_push(body, 0) }  // i64.store32 (0x3E) align=2
+            else { vec_push(body, 55) vec_push(body, 3) vec_push(body, 0) }                    // i64.store (0x37) align=3
+            vec_clear(call_args)
+            if op == IR_TAILCALL { wasm_i64_const(body, 0) vec_push(body, 15) }
+            else if dst >= 0 { wasm_i64_const(body, 0) wasm_lset(body, nparams + dst) }
+            return
+        }
+
+        let fidx = wasm_find_fn(fn_hashes, a)
+        let mut ai = 0
+        while ai < ac {
+            wasm_lget(body, nparams + vec_get(call_args, ai))
+            ai = ai + 1
+        }
+        vec_clear(call_args)
+        if fidx >= 0 {
+            vec_push(body, 16) // call
+            wasm_uleb(body, fidx)
+        } else {
+            // Unknown call fallback: drop args and push 0
+            let mut di = 0
+            while di < ac { vec_push(body, 26) di = di + 1 }
+            wasm_i64_const(body, 0)
+        }
+        if op == IR_TAILCALL {
+            vec_push(body, 15) // return
+        } else if dst >= 0 {
+            wasm_lset(body, nparams + dst)
+        } else {
+            vec_push(body, 26) // drop
+        }
+        return
+    }
+    if op == IR_RET {
+        if a >= 0 { wasm_lget(body, nparams + a) } else { wasm_i64_const(body, 0) }
+        vec_push(body, 15) // return
+        return
+    }
+}
+
+// Compile one optimized IR function into a WebAssembly Code Section body entry
+fn emit_ir_wasm_func(
+    ir: &VecI64, meta: &VecI64, nparams: i64,
+    fn_hashes: &VecI64, out_body: &mut VecI64
+) -> void {
+    let nv = vec_get(meta, 0)
+    let nl = vec_get(meta, 1)
+    let n = vec_len(ir)
+
+    // Partition IR into basic blocks split at every IR_LABEL
+    let mut bb_starts = vec_new()
+    vec_push(&mut bb_starts, 0)
+    let mut lbl_to_bb = vec_filled(nl + 4, 0)
+    let mut p = 0
+    while p < n {
+        if vec_get(ir, p) == IR_LABEL {
+            let lid = vec_get(ir, p + 2)
+            let bid = vec_len(&bb_starts)
+            vec_push(&mut bb_starts, p)
+            vec_set(&mut lbl_to_bb, lid, bid)
+        }
+        p = p + 4
+    }
+    vec_push(&mut bb_starts, n)
+    let nbb = vec_len(&bb_starts) - 1
+
+    let mut body = vec_new()
+    // Local declarations:
+    //   group 1: nv locals of type i64 (0x7E = 126) -> indices nparams .. nparams+nv-1
+    //   group 2: 1 local of type i32 (0x7F = 127) -> $pc at index nparams+nv (only if nbb > 1)
+    let pc_loc = nparams + nv
+    if nbb > 1 {
+        if nv > 0 {
+            vec_push(&mut body, 2) // 2 local groups
+            wasm_uleb(&mut body, nv) vec_push(&mut body, 126)
+            vec_push(&mut body, 1) vec_push(&mut body, 127)
+        } else {
+            vec_push(&mut body, 1)
+            vec_push(&mut body, 1) vec_push(&mut body, 127)
+        }
+    } else {
+        if nv > 0 {
+            vec_push(&mut body, 1)
+            wasm_uleb(&mut body, nv) vec_push(&mut body, 126)
+        } else {
+            vec_push(&mut body, 0)
+        }
+    }
+
+    let mut call_args = vec_new()
+
+    if nbb == 1 {
+        let mut ip = 0
+        while ip < n {
+            wasm_emit_inst(&mut body,
+                vec_get(ir, ip), vec_get(ir, ip + 1), vec_get(ir, ip + 2), vec_get(ir, ip + 3),
+                nparams, pc_loc, 0, &lbl_to_bb, fn_hashes, &mut call_args)
+            ip = ip + 4
+        }
+    } else {
+        // Structured Relooper / br_table State Machine:
+        // (loop $dispatch (block $b_{K-1} ... (block $b_0 (local.get $pc) (br_table 0..K-1 0)) bb0 ) bb1 ... )
+        vec_push(&mut body, 3) vec_push(&mut body, 64) // loop (void)
+        let mut bi = 0
+        while bi < nbb {
+            vec_push(&mut body, 2) vec_push(&mut body, 64) // block (void)
+            bi = bi + 1
+        }
+        wasm_lget(&mut body, pc_loc)
+        vec_push(&mut body, 14) // br_table
+        wasm_uleb(&mut body, nbb)
+        bi = 0
+        while bi < nbb {
+            wasm_uleb(&mut body, bi)
+            bi = bi + 1
+        }
+        wasm_uleb(&mut body, 0) // default -> block 0
+
+        bi = 0
+        while bi < nbb {
+            vec_push(&mut body, 11) // end block $b_{bi}
+            let d_to_loop = nbb - 1 - bi
+            let s_ip = vec_get(&bb_starts, bi)
+            let e_ip = vec_get(&bb_starts, bi + 1)
+            let mut ip = s_ip
+            while ip < e_ip {
+                wasm_emit_inst(&mut body,
+                    vec_get(ir, ip), vec_get(ir, ip + 1), vec_get(ir, ip + 2), vec_get(ir, ip + 3),
+                    nparams, pc_loc, d_to_loop, &lbl_to_bb, fn_hashes, &mut call_args)
+                ip = ip + 4
+            }
+            bi = bi + 1
+        }
+        vec_push(&mut body, 11) // end loop $dispatch
+    }
+
+    // Default fallback return 0 + function end
+    wasm_i64_const(&mut body, 0)
+    vec_push(&mut body, 11) // end func
+
+    let blen = vec_len(&body)
+    wasm_uleb(out_body, blen)
+    let mut k = 0
+    while k < blen {
+        vec_push(out_body, vec_get(&body, k))
+        k = k + 1
+    }
+}
+
+// Compile full punk source file into a browser-executable WebAssembly 1.0 (.wasm) module!
+fn compile_wasm_module(src: &VecI64, out: &mut VecI64) -> void {
+    let n = vec_len(src)
+
+    // Pass 1: Discover all functions (hash, ASCII name span, param count, body brace pos)
+    let mut fn_hashes = vec_new()
+    let mut fn_nstart = vec_new()
+    let mut fn_nlen = vec_new()
+    let mut fn_nparams = vec_new()
+    let mut fn_param_start = vec_new()
+    let mut fn_body_pos = vec_new()
+
+    let mut st = vec_filled(8, 0)
+    vec_set(&mut st, 1, n)
+    while vec_get(&st, 0) < n {
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) >= n { break }
+        let kw = read_hash(src, &mut st)
+        if kw != hash_fn() {
+            while vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) != 10 {
+                vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            }
+            continue
+        }
+        skip_ws(src, &mut st)
+        let ns = vec_get(&st, 0)
+        let fh = read_hash(src, &mut st)
+        let nl = vec_get(&st, 0) - ns
+        let mut np = 0
+        skip_ws(src, &mut st)
+        let ps = vec_get(&st, 0)
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 40 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            while vec_get(&st, 0) < n {
+                skip_ws(src, &mut st)
+                if vec_get(src, vec_get(&st, 0)) == 41 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) break }
+                let _pn = read_hash(src, &mut st)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 58 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                let _isr = skip_type(src, &mut st)
+                np = np + 1
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 44 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            }
+        }
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) + 1 < n && vec_get(src, vec_get(&st, 0)) == 45 && vec_get(src, vec_get(&st, 0) + 1) == 62 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 2)
+            skip_type(src, &mut st)
+        }
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 123 {
+            let bpos = vec_get(&st, 0)
+            vec_push(&mut fn_hashes, fh)
+            vec_push(&mut fn_nstart, ns)
+            vec_push(&mut fn_nlen, nl)
+            vec_push(&mut fn_nparams, np)
+            vec_push(&mut fn_param_start, ps)
+            vec_push(&mut fn_body_pos, bpos)
+            // Skip balanced function body
+            let mut depth = 1
+            vec_set(&mut st, 0, bpos + 1)
+            while vec_get(&st, 0) < n && depth > 0 {
+                let c = vec_get(src, vec_get(&st, 0))
+                if c == 34 {
+                    vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                    while vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) != 34 {
+                        if vec_get(src, vec_get(&st, 0)) == 92 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                        vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                    }
+                } else if c == 47 && vec_get(&st, 0) + 1 < n && vec_get(src, vec_get(&st, 0) + 1) == 47 {
+                    while vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) != 10 {
+                        vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+                    }
+                } else if c == 123 { depth = depth + 1 }
+                else if c == 125 { depth = depth - 1 }
+                vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            }
+        }
+    }
+
+    let nfns = vec_len(&fn_hashes)
+
+    // Pass 2: Lower, optimize, and emit each function's WASM body
+    let mut code_sec = vec_new()
+    wasm_uleb(&mut code_sec, nfns)
+    let mut inl_meta = vec_new()
+    let mut inl_data = vec_new()
+
+    let mut fi = 0
+    while fi < nfns {
+        let fh = vec_get(&fn_hashes, fi)
+        let np = vec_get(&fn_nparams, fi)
+        vec_set(&mut st, 0, vec_get(&fn_param_start, fi))
+        let mut pnames = vec_new()
+        let mut pis_refs = vec_new()
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 40 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            while vec_get(&st, 0) < n {
+                skip_ws(src, &mut st)
+                if vec_get(src, vec_get(&st, 0)) == 41 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) break }
+                let pn = read_hash(src, &mut st)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 58 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                let isr = skip_type(src, &mut st)
+                vec_push(&mut pnames, pn)
+                vec_push(&mut pis_refs, isr)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 44 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            }
+        }
+        vec_set(&mut st, 0, vec_get(&fn_body_pos, fi) + 1)
+
+        let mut ir_buf = vec_new()
+        let mut ir_meta = vec_filled(6, 0)
+        vec_set(&mut ir_meta, 3, -1)
+        vec_set(&mut ir_meta, 4, -1)
+        vec_set(&mut ir_meta, 5, fh)
+        let mut ir_vars = vec_new()
+        let mut ip = 0
+        while ip < np {
+            let pv = ir_new_vreg(&mut ir_meta)
+            ir_emit(&mut ir_buf, IR_PARAM, pv, ip, 0)
+            ir_def_var(&mut ir_vars, vec_get(&pnames, ip), pv, vec_get(&pis_refs, ip))
+            ip = ip + 1
+        }
+        ir_lower_block(src, &mut st, &mut ir_vars, &mut ir_meta, &mut ir_buf)
+        if vec_get(&ir_meta, 2) == 0 {
+            opt_inline_calls(&mut ir_buf, &mut ir_meta, &inl_meta, &inl_data)
+            opt_run_all(&mut ir_buf, &mut ir_meta)
+            if fh != hash_main() && inl_can_archive(&ir_buf) == 1 {
+                inl_archive(fh, &ir_buf, vec_get(&ir_meta, 0), vec_get(&ir_meta, 1), &mut inl_meta, &mut inl_data)
+            }
+            emit_ir_wasm_func(&ir_buf, &ir_meta, np, &fn_hashes, &mut code_sec)
+        } else {
+            // Fallback empty body returning 0
+            vec_push(&mut code_sec, 4)
+            vec_push(&mut code_sec, 0)
+            vec_push(&mut code_sec, 66)
+            vec_push(&mut code_sec, 0)
+            vec_push(&mut code_sec, 11)
+        }
+        fi = fi + 1
+    }
+
+    // Build WASM Binary Header: \0asm + version 1
+    emit_u8(out, 0) emit_u8(out, 97) emit_u8(out, 115) emit_u8(out, 109)
+    emit_u8(out, 1) emit_u8(out, 0) emit_u8(out, 0) emit_u8(out, 0)
+
+    // Section 1: Type Section (1 signature per function: (i64^nparams) -> i64)
+    let mut type_sec = vec_new()
+    wasm_uleb(&mut type_sec, nfns)
+    fi = 0
+    while fi < nfns {
+        let np = vec_get(&fn_nparams, fi)
+        vec_push(&mut type_sec, 96) // func type 0x60
+        wasm_uleb(&mut type_sec, np)
+        let mut pi = 0
+        while pi < np { vec_push(&mut type_sec, 126) pi = pi + 1 } // i64
+        vec_push(&mut type_sec, 1)
+        vec_push(&mut type_sec, 126) // -> i64
+        fi = fi + 1
+    }
+    wasm_emit_section(out, 1, &type_sec)
+
+    // Section 3: Function Section
+    let mut func_sec = vec_new()
+    wasm_uleb(&mut func_sec, nfns)
+    fi = 0
+    while fi < nfns {
+        wasm_uleb(&mut func_sec, fi)
+        fi = fi + 1
+    }
+    wasm_emit_section(out, 3, &func_sec)
+
+    // Section 5: Memory Section (1 linear memory, min = 32 pages = 2 MiB!)
+    let mut mem_sec = vec_new()
+    vec_push(&mut mem_sec, 1)
+    vec_push(&mut mem_sec, 0)   // flags: min only
+    wasm_uleb(&mut mem_sec, 32) // 32 * 64 KiB = 2 MiB
+    wasm_emit_section(out, 5, &mem_sec)
+
+    // Section 7: Export Section ("memory" + every punk function by exact name!)
+    let mut exp_sec = vec_new()
+    wasm_uleb(&mut exp_sec, nfns + 1)
+    // Export "memory" (len=6, kind=2, idx=0)
+    vec_push(&mut exp_sec, 6)
+    vec_push(&mut exp_sec, 109) vec_push(&mut exp_sec, 101) vec_push(&mut exp_sec, 109)
+    vec_push(&mut exp_sec, 111) vec_push(&mut exp_sec, 114) vec_push(&mut exp_sec, 121)
+    vec_push(&mut exp_sec, 2) vec_push(&mut exp_sec, 0)
+    fi = 0
+    while fi < nfns {
+        let ns = vec_get(&fn_nstart, fi)
+        let nl = vec_get(&fn_nlen, fi)
+        wasm_uleb(&mut exp_sec, nl)
+        let mut ci = 0
+        while ci < nl {
+            vec_push(&mut exp_sec, vec_get(src, ns + ci))
+            ci = ci + 1
+        }
+        vec_push(&mut exp_sec, 0) // kind = func
+        wasm_uleb(&mut exp_sec, fi)
+        fi = fi + 1
+    }
+    wasm_emit_section(out, 7, &exp_sec)
+
+    // Section 10: Code Section
+    wasm_emit_section(out, 10, &code_sec)
+}
