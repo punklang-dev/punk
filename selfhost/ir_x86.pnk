@@ -664,7 +664,7 @@ fn emit_ir_x86_64(ir: &VecI64, meta: &VecI64, allow_r12: i64, patches: &mut VecI
             let ac = vec_len(&call_args)
             x86_emit_call_args(code, &loc, &call_args)
             vec_clear(&mut call_args)
-            if emit_rt_builtin(code, a) == 0 && emit_uefi_ext_builtin(code, a) == 0 && emit_ml_builtin(code, a) == 0 {
+            if emit_rt_builtin(code, a) == 0 && emit_uefi_ext_builtin(code, a) == 0 && emit_ml_builtin(code, a) == 0 && emit_ml_v2_builtin(code, a) == 0 {
                 emit_u8(code, 232)
                 vec_push(patches, a)
                 vec_push(patches, vec_len(code))
@@ -676,7 +676,7 @@ fn emit_ir_x86_64(ir: &VecI64, meta: &VecI64, allow_r12: i64, patches: &mut VecI
             let ac = vec_len(&call_args)
             x86_emit_call_args(code, &loc, &call_args)
             vec_clear(&mut call_args)
-            if emit_rt_builtin(code, a) == 1 || emit_uefi_ext_builtin(code, a) == 1 || emit_ml_builtin(code, a) == 1 {
+            if emit_rt_builtin(code, a) == 1 || emit_uefi_ext_builtin(code, a) == 1 || emit_ml_builtin(code, a) == 1 || emit_ml_v2_builtin(code, a) == 1 {
                 x86_emit_teardown(code, callee_mask, frame_sz)
                 emit_u8(code, 195)
             } else {

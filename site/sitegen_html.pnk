@@ -399,10 +399,10 @@ fn emit_ecosystem(b: &mut VecI64) -> void {
     w_ln(b, &e19) w_ln(b, &e20) w_ln(b, &e21) w_ln(b, &e22) w_ln(b, &e23) w_ln(b, &e24)
     w_ln(b, &e25) w_ln(b, &e26) w_ln(b, &e27) w_ln(b, &e28) w_ln(b, &e29) w_ln(b, &e30)
 
-    let c0tc = bytes("tag-sky") let c0tt = bytes("28 KB · 516 TOK/S · 0 LIBC") let c0ti = bytes("punkAI — Native Transformer LLM Engine")
-    let c0p1 = bytes("100% pure <code>punk</code> Llama-2 inference engine + SentencePiece BPE tokenizer + 6.1 KB Q8_0 quantizer using native <strong>AVX2 + FMA</strong> and zero-copy <code>mmap</code> (0 C, 0 Python, 0 PyTorch, 0 <code>libc</code>).")
-    let c0p2 = bytes("Runs real 15M-param Llama-2 weights at <strong>516 tok/s</strong> in Q8_0 (17.1 MB, 71% smaller) and <strong>302 tok/s</strong> in f32 (100% token-identical to <code>llama2.c</code>).")
-    let c0u = bytes("https://github.com/punklang-dev/punkAI") let c0l = bytes("Explore punkAI")
+    let c0tc = bytes("tag-sky") let c0tt = bytes("40 KB · 78 TOK/S GGUF · 0 LIBC") let c0ti = bytes("punkAI 2.0 — Native GGUF LLM Engine")
+    let c0p1 = bytes("100% pure <code>punk</code> GGUF v3 inference engine with lock-free <code>SYS_clone</code>/<code>SYS_futex</code> work-stealing threads, AVX2+F16C+FMA <code>Q4_0/Q8_0/Q6_K/F16</code> kernels, AVX2 SwiGLU/RoPE/GQA, and full 151K BPE tokenizer (0 C, 0 Python, 0 <code>libc</code>).")
+    let c0p2 = bytes("Runs <strong>Qwen2.5-0.5B-Instruct Q4_0</strong> in Spanish &amp; English at <strong>76.9 tok/s</strong> (6 threads, <strong>79.8 tok/s</strong> peak) in just <strong>358 MB RAM</strong> with 30 ms cold load, plus Llama-2 <code>stories15M</code> Q8_0 at <strong>516 tok/s</strong>.")
+    let c0u = bytes("https://github.com/punklang-dev/punkAI") let c0l = bytes("Explore punkAI 2.0")
     comp_eco_card(b, &c0tc, &c0tt, &c0ti, &c0p1, &c0p2, &c0u, &c0l)
 
     let c1tc = bytes("tag-ok") let c1tt = bytes("DUAL EDITION BROWSER") let c1ti = bytes("punkWeb 2.2 &amp; 1.0 Native")

@@ -1432,6 +1432,7 @@ fn emit_rt_builtin(code: &mut VecI64, h: i64) -> i64 {
     }
     if emit_uefi_ext_builtin(code, h) == 1 { return 1 }
     if emit_ml_builtin(code, h) == 1 { return 1 }
+    if emit_ml_v2_builtin(code, h) == 1 { return 1 }
     if h == hash_x11_blit_2x() {
         // Ultra-fast 320x200 -> 640x400 24-bit TrueColor X11 PutImage blitter (0 libc, <0.5ms/frame!)
         // Args: rdi=fd, rsi=drawable, rdx=gc, rcx=&fb (VecI64 of 64000 0x00RRGGBB pixels)
@@ -5424,6 +5425,7 @@ import "selfhost/ir_arm64.pnk"
 import "selfhost/ir_wasm.pnk"
 import "selfhost/uefi_rt.pnk"
 import "selfhost/ml_rt.pnk"
+import "selfhost/ml_rt_v2.pnk"
 
 fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mut VecI64, code: &mut VecI64) -> void {
     let mut inl_meta = vec_new()
