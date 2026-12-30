@@ -399,10 +399,10 @@ fn emit_ecosystem(b: &mut VecI64) -> void {
     w_ln(b, &e19) w_ln(b, &e20) w_ln(b, &e21) w_ln(b, &e22) w_ln(b, &e23) w_ln(b, &e24)
     w_ln(b, &e25) w_ln(b, &e26) w_ln(b, &e27) w_ln(b, &e28) w_ln(b, &e29) w_ln(b, &e30)
 
-    let c0tc = bytes("tag-sky") let c0tt = bytes("46 KB · GGUF Q4_K_M · 0 LIBC") let c0ti = bytes("punkAI 2.0 — Native GGUF LLM Engine")
-    let c0p1 = bytes("100% pure <code>punk</code> GGUF v3 inference engine with lock-free <code>SYS_clone</code>/<code>SYS_futex</code> work-stealing, native AVX2 <code>Q4_K/Q6_K/Q4_0/Q8_0/F16</code> kernels, AVX2 SwiGLU/RoPE/GQA, Min-P sampling, and Qwen2.5 + Llama-3.2 chat templates (0 C, 0 Python, 0 <code>libc</code>).")
-    let c0p2 = bytes("Runs <strong>Qwen2.5-3B-Instruct Q4_K_M</strong> at <strong>10.7–12.4 tok/s</strong> (1.87 GB RAM, 30 ms load), <strong>Qwen2.5-0.5B Q4_0</strong> at <strong>78 tok/s</strong> (358 MB RAM), and Llama-2 <code>stories15M</code> at <strong>516 tok/s</strong>.")
-    let c0u = bytes("https://github.com/punklang-dev/punkAI") let c0l = bytes("Explore punkAI 2.0")
+    let c0tc = bytes("tag-sky") let c0tt = bytes("50 KB ENGINE · AGENTIC IDE · 0 LIBC") let c0ti = bytes("punkAI Studio 3.0 — Local Agentic IDE")
+    let c0p1 = bytes("Claude/Antigravity-style local desktop IDE + 50 KB 0-<code>libc</code> GGUF v3 engine (<code>Q4_K/Q6_K/Q4_0/Q8_0/F16</code>, lock-free <code>SYS_clone</code> work-stealing, AVX2 SwiGLU/RoPE/GQA) with <strong>live Internet RAG</strong>, <strong>embedded WebKit2 Browser</strong>, Project File Explorer, Code Editor &amp; Terminal.")
+    let c0p2 = bytes("Runs open models like <strong>Dolphin 3.0 Llama-3.2 3B</strong> &amp; <strong>Qwen2.5-3B Q4_K_M</strong> (~10–12 tok/s, 1.87 GB RAM, 30 ms load), <strong>Qwen2.5-0.5B</strong> at <strong>78 tok/s</strong> (358 MB RAM), and <code>stories15M</code> at <strong>516 tok/s</strong>.")
+    let c0u = bytes("https://github.com/punklang-dev/punkAI") let c0l = bytes("Explore punkAI Studio 3.0")
     comp_eco_card(b, &c0tc, &c0tt, &c0ti, &c0p1, &c0p2, &c0u, &c0l)
 
     let c1tc = bytes("tag-ok") let c1tt = bytes("DUAL EDITION BROWSER") let c1ti = bytes("punkWeb 2.2 &amp; 1.0 Native")
