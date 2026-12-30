@@ -5903,8 +5903,8 @@ fn emit_uefi_entry(code: &mut VecI64) -> i64 {
     // MS x64 ABI entry: rcx=ImageHandle, rdx=SystemTable, rsp is 8 mod 16
     emit_u8(code, 83) emit_u8(code, 65) emit_u8(code, 84) emit_u8(code, 65) emit_u8(code, 85)
     emit_u8(code, 65) emit_u8(code, 86) emit_u8(code, 65) emit_u8(code, 87) // push rbx,r12,r13,r14,r15 (40B -> rsp aligned!)
-    // Reserve 256B: [rsp+0..31]=MS shadow, [rsp+32..55]=stack args, [rsp+64..191]=uefi_ctx(128B), [rsp+192]=tmp, [rsp+200..215]=GUID
-    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_i32(code, 256) // sub rsp, 256
+    // Reserve 320B: [rsp+0..31]=MS shadow, [rsp+32..55]=stack args, [rsp+64..191]=uefi_ctx, [rsp+192..215]=tmp/GUID, [rsp+224..239]=clip_rect
+    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_i32(code, 320) // sub rsp, 320
     emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 100) emit_u8(code, 36) emit_u8(code, 64) // lea r12, [rsp+64] (uefi_ctx)
     emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 84) emit_u8(code, 36) emit_u8(code, 32)  // [r12+32] = SystemTable
     emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 66) emit_u8(code, 96)                    // mov rax, [rdx+96] (BootServices)
@@ -6040,7 +6040,7 @@ fn emit_uefi_entry(code: &mut VecI64) -> i64 {
     emit_i32(code, 0)
     // Return EFI_SUCCESS (0)
     emit_u8(code, 49) emit_u8(code, 192)
-    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 196) emit_i32(code, 256) // add rsp, 256
+    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 196) emit_i32(code, 320) // add rsp, 320
     emit_u8(code, 65) emit_u8(code, 95) emit_u8(code, 65) emit_u8(code, 94)
     emit_u8(code, 65) emit_u8(code, 93) emit_u8(code, 65) emit_u8(code, 92) emit_u8(code, 91)
     emit_u8(code, 195) // ret
