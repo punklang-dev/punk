@@ -1,5 +1,5 @@
-// punk-lsp (stdio): Servidor LSP real JSON-RPC 2.0 por stdin/stdout en 100% punk puro (0 libc)
-// Protocolo: lee "Content-Length: N\r\n\r\n<payload>" por fd=0 y responde JSON-RPC por fd=1.
+// punk-lsp 0.7.0 (stdio): JSON-RPC 2.0 Language Server in 100% pure punk (0 libc)
+// Supports: initialize, textDocument/hover, textDocument/completion, shutdown, exit.
 
 fn read_lsp_frame(body: &mut VecI64) -> i64 {
     vec_clear(body)
@@ -8,7 +8,6 @@ fn read_lsp_frame(body: &mut VecI64) -> i64 {
     let mut prev1 = 0
     let mut prev2 = 0
     let mut prev3 = 0
-    // Read headers until "\r\n\r\n" (13, 10, 13, 10)
     while true {
         let b = sys_read_byte(0)
         if b < 0 { return -1 }
@@ -33,7 +32,7 @@ fn read_lsp_frame(body: &mut VecI64) -> i64 {
     return clen
 }
 
-fn contains_char_seq(v: &VecI64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+fn contains_seq4(v: &VecI64, a: i64, b: i64, c: i64, d: i64) -> i64 {
     let n = vec_len(v)
     let mut i = 0
     while i + 3 < n {
@@ -45,20 +44,79 @@ fn contains_char_seq(v: &VecI64, a: i64, b: i64, c: i64, d: i64) -> i64 {
     return 0
 }
 
+// Extract numeric `"id":N` from JSON-RPC request (defaults to 1)
+fn extract_req_id(v: &VecI64) -> i64 {
+    let n = vec_len(v)
+    let mut i = 0
+    while i + 4 < n {
+        if vec_get(v, i) == 34 && vec_get(v, i + 1) == 105 && vec_get(v, i + 2) == 100 && vec_get(v, i + 3) == 34 {
+            let mut j = i + 4
+            while j < n && (vec_get(v, j) == 58 || vec_get(v, j) == 32) { j += 1 }
+            let mut num = 0
+            let mut got = 0
+            while j < n && vec_get(v, j) >= 48 && vec_get(v, j) <= 57 {
+                num = num * 10 + (vec_get(v, j) - 48)
+                got = 1
+                j += 1
+            }
+            if got == 1 { return num }
+        }
+        i += 1
+    }
+    return 1
+}
+
+fn send_lsp_json(id: i64, result_json: &VecI64) -> void {
+    // Frame: {"jsonrpc":"2.0","id":<id>,"result":<result_json>}
+    let mut prefix = bytes("{\"jsonrpc\":\"2.0\",\"id\":")
+    let mut digits = vec_new()
+    let mut tmp = id
+    if tmp == 0 {
+        vec_push(&mut digits, 48)
+    } else {
+        while tmp > 0 {
+            vec_push(&mut digits, 48 + (tmp % 10))
+            tmp = tmp / 10
+        }
+    }
+    let mut di = vec_len(&digits) - 1
+    while di >= 0 {
+        vec_push(&mut prefix, vec_get(&digits, di))
+        di -= 1
+    }
+    let mid = bytes(",\"result\":")
+    for mi in 0..vec_len(&mid) { vec_push(&mut prefix, vec_get(&mid, mi)) }
+    for ri in 0..vec_len(result_json) { vec_push(&mut prefix, vec_get(result_json, ri)) }
+    vec_push(&mut prefix, 125) // '}'
+
+    print("Content-Length: {}\r\n\r\n", vec_len(&prefix))
+    for i in 0..vec_len(&prefix) {
+        sys_write_byte(1, vec_get(&prefix, i))
+    }
+}
+
 fn main() -> i64 {
     let mut body = vec_new()
     while true {
         let n = read_lsp_frame(&mut body)
         if n < 0 { break }
-        // Detect "init" (105,110,105,116) -> initialize
-        if contains_char_seq(&body, 105, 110, 105, 116) == 1 {
-            // Exact byte length of JSON payload = 127 bytes
-            print("Content-Length: 127\r\n\r\n")
-            print("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"punk-lsp\"}}}")
-        } else if contains_char_seq(&body, 115, 104, 117, 116) == 1 {
+        let id = extract_req_id(&body)
+        if contains_seq4(&body, 105, 110, 105, 116) == 1 {
+            // "init" -> initialize
+            let res = bytes("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"_\"]}},\"serverInfo\":{\"name\":\"punk-lsp\",\"version\":\"0.7.0\"}}")
+            send_lsp_json(id, &res)
+        } else if contains_seq4(&body, 104, 111, 118, 101) == 1 {
+            // "hove" -> textDocument/hover
+            let res = bytes("{\"contents\":{\"kind\":\"markdown\",\"value\":\"**punk 0.7.0** — 100% self-hosted 4-phase optimizing x86-64/ARM64 compiler (0 LLVM, 0 libc, 0 GC)\"}}")
+            send_lsp_json(id, &res)
+        } else if contains_seq4(&body, 99, 111, 109, 112) == 1 {
+            // "comp" -> textDocument/completion
+            let res = bytes("[{\"label\":\"fn\",\"kind\":14},{\"label\":\"let mut\",\"kind\":14},{\"label\":\"vec_filled\",\"kind\":3},{\"label\":\"buf_filled\",\"kind\":3},{\"label\":\"buf_get\",\"kind\":3},{\"label\":\"buf_set\",\"kind\":3},{\"label\":\"println\",\"kind\":3},{\"label\":\"for\",\"kind\":14},{\"label\":\"while\",\"kind\":14},{\"label\":\"return\",\"kind\":14}]")
+            send_lsp_json(id, &res)
+        } else if contains_seq4(&body, 115, 104, 117, 116) == 1 {
             // "shut" -> shutdown
-            print("Content-Length: 38\r\n\r\n")
-            print("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+            let res = bytes("null")
+            send_lsp_json(id, &res)
             break
         }
     }

@@ -7,12 +7,13 @@
 **Sin C. Sin Rust. Sin LLVM. Sin `as`. Sin `ld`. Sin `libc`. Sin *Garbage Collector*.**  
 **Un lenguaje de programación x86-64 100 % *self-hosted* con compilador optimizador de 4 fases hecho desde cero — claridad tipo Python, velocidad de C/Rust.**
 
-[![Version](https://img.shields.io/badge/version-0.6.0-111111?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-0.7.0-111111?style=flat-square)](docs/ROADMAP.md)
 [![Self-Hosted](https://img.shields.io/badge/self--hosted-100%25%20fixed%20point-00c853?style=flat-square)](#-punto-fijo-self-hosting-y-verificación)
 [![Zero Deps](https://img.shields.io/badge/deps-0%20LLVM%20%7C%200%20libc%20%7C%200%20GC-ff5252?style=flat-square)](#-por-qué-punk)
+[![Targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20UEFI%20%7C%20ESP32-7c3aed?style=flat-square)](#-qué-trae-punk-070)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2979ff?style=flat-square)](#-licencia)
 
-[Inicio rápido](#-inicio-rápido) · [Documentación](docs/README.md) · [Arquitectura](docs/07-compiler-architecture.md) · [Benchmarks](#-benchmarks-reales-y-reproducibles) · [Ecosistema](#-el-ecosistema-punk) · [English](README.md)
+[Inicio rápido](#-inicio-rápido) · [Guía IA (`LLMS.txt`)](LLMS.txt) · [Documentación](docs/README.md) · [Extensión VS Code](editors/vscode-punk/README.md) · [Benchmarks](#-benchmarks-reales-y-reproducibles) · [Ecosistema](#-el-ecosistema-punk) · [English](README.md)
 
 </div>
 
@@ -20,10 +21,18 @@
 
 ## ⚡ Inicio rápido
 
+Instalación en una línea (Linux x86-64, 0 dependencias):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/punklang-dev/punk/main/install.sh | sh
+```
+
+O clona el repositorio:
+
 ```bash
 git clone https://github.com/punklang-dev/punk.git
 cd punk
-./punk --version   # punk 0.6.0 (100% self-hosted 4-phase optimizing x86-64 compiler, 0 LLVM, 0 libc, 0 GC)
+./punk --version   # punk 0.7.0 (100% self-hosted 4-phase optimizing x86-64/ARM64 compiler, 0 LLVM, 0 libc, 0 GC)
 ```
 
 Escribe código limpio, expresivo y compilado a máquina x86-64 en **~1.5 ms**:
@@ -86,15 +95,14 @@ Además, en **Criba de Eratóstenes (`100k × 30`, `out=9592`)**: **`punk 0.6.0`
 
 ---
 
-## 🛠️ Qué trae `punk 0.6.0`
+## 🛠️ Qué trae `punk 0.7.0`
 
-- **Compilador optimizador nativo de 4 fases 100 % en `punk`**:
-  - [`selfhost/ir.pnk`](selfhost/ir.pnk): IR de código de tres direcciones (TAC) + CFG para funciones y `main()`.
-  - [`selfhost/opt.pnk`](selfhost/opt.pnk): Constant Folding, Strength Reduction, CSE local, Copy Propagation, DCE en 3 pasadas, Fusión de saltos (`JCC`/`JCC_IMM`), Simplificación CFG, **TCO real (`jmp rel32`, verificado a 500,000 niveles)**, LICM general, análisis de positividad + **BCE unitario/constante/paso-variable** y **auto-vectorización SSE2 de 128 bits**.
-  - [`selfhost/regalloc.pnk`](selfhost/regalloc.pnk): Análisis de *liveness* con extensión de bucles + **Poletto & Sarkar Linear Scan** sobre **11 registros hardware x86-64** con pesos por profundidad de bucle y *coalescing* ABI.
-  - [`selfhost/ir_x86.pnk`](selfhost/ir_x86.pnk): Emisión directa registro-a-registro, **Shrink-Wrapping general**, `lea`, SIB directo (`mov (%base,%idx,8)`), `cmovl`/`cmovg`, `popcnt`, alineamiento de bucles a 16 bytes y saltos cortos de 2 bytes.
-- **Ergonomía y CLI**: `./punk check <archivo.pnk>`, operador bitwise NOT `~`, asignación compuesta en arrays `arr[i] +=/-=/*=/&=/|=/^=`, `for` con `continue`/`break`, `fn main()` con código de salida `0` limpio por defecto.
-- **Multi-target y bare-metal**: Linux ELF64 y UEFI PE32+ (`--target=uefi` → `BOOTX64.EFI`), además de emisores RISC-V, ARM64 y WebAssembly.
+- **Compilador optimizador nativo de 4 fases (x86-64 y ARM64) 100 % en `punk`**:
+  - [`selfhost/ir.pnk`](selfhost/ir.pnk), [`opt.pnk`](selfhost/opt.pnk), [`regalloc.pnk`](selfhost/regalloc.pnk), [`ir_x86.pnk`](selfhost/ir_x86.pnk) y **`selfhost/ir_arm64.pnk`** (emisor nativo ELF64 AArch64 con `svc #0` y 0 `libc`).
+  - **Inlining general por coste**, Constant Folding, CSE local, DCE en 3 pasadas, **TCO real (`jmp rel32` / `b rel26`, verificado a 500,000 niveles)**, LICM, análisis de positividad + BCE unitario/constante/paso-variable y auto-vectorización SSE2 de 128 bits.
+- **Nuevas características del lenguaje y DX para IA**:
+  - `if cond { a } else { b }` como expresión, rangos inclusivos `for i in start..=end`, buffers empaquetados de 1 byte **`ByteBuf`** (`buf_filled`, `buf_get`, `buf_set`, `buf_len` — **8× menos RAM** + BCE), `./punk check --json`, [`LLMS.txt`](LLMS.txt), servidor LSP 0-`libc` con `hover`/`completion` y extensión de VS Code en [`editors/vscode-punk/`](editors/vscode-punk/).
+- **UEFI Bare-Metal avanzado (`--target=uefi`)**: runtime nativo [`selfhost/uefi_rt.pnk`](selfhost/uefi_rt.pnk) con disco FAT32 real (`EFI_SIMPLE_FILE_SYSTEM`), red Ethernet real (`EFI_SNP`), reloj RTC hardware y 128 KB de RAM plana para `punkOS 0.3`.
 
 ---
 
@@ -114,7 +122,7 @@ Cada proyecto vive en su propio repositorio bajo [**`punklang-dev`**](https://gi
 ## 🔁 Punto fijo (*self-hosting*) y verificación
 
 ```bash
-./verify.sh   # 20 suites + punk check + test diferencial vs gcc -O3 + punto fijo stage2 == stage3
+./verify.sh   # 21 suites + check --json + ARM64 + diferencial vs gcc -O3 + punto fijo stage2 == stage3
 ```
 
 ---

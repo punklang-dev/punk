@@ -15,7 +15,7 @@ fn ir_is_pure(op: i64) -> i64 {
         return 1
     }
     if op == IR_MIN || op == IR_MAX || op == IR_POPCNT { return 1 }
-    if op == IR_VPTR || op == IR_VLEN || op == IR_MLOAD { return 1 }
+    if op == IR_VPTR || op == IR_VLEN || op == IR_MLOAD || op == IR_MBLOAD { return 1 }
     return 0
 }
 
@@ -23,7 +23,7 @@ fn ir_has_dst(op: i64) -> i64 {
     if op == IR_NOP || op == IR_LABEL || op == IR_JMP || op == IR_JZ || op == IR_JNZ ||
        op == IR_JCC || op == IR_JCC_IMM || op == IR_ARG || op == IR_RET || op == IR_TAILCALL ||
        op == IR_PRINTLN_I64 || op == IR_PRINT_I64 ||
-       op == IR_VSTORE || op == IR_MSTORE || op == IR_BCHK ||
+       op == IR_VSTORE || op == IR_MSTORE || op == IR_BSTORE || op == IR_MBSTORE || op == IR_BCHK ||
        op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
         return 0
     }
@@ -42,6 +42,7 @@ fn ir_op_uses_b(op: i64) -> i64 {
     if (op >= IR_ADD && op <= IR_SHR) || (op >= IR_EQ && op <= IR_GE) ||
        op == IR_JCC || op == IR_MIN || op == IR_MAX ||
        op == IR_VLOAD || op == IR_VSTORE || op == IR_MLOAD || op == IR_MSTORE ||
+       op == IR_BLOAD || op == IR_BSTORE || op == IR_MBLOAD || op == IR_MBSTORE ||
        op == IR_BCHK || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST || op == IR_SIMD_SUM {
         return 1
     }
@@ -66,7 +67,8 @@ fn ir_count_def_use(ir: &VecI64, nv: i64, defs: &mut VecI64, uses: &mut VecI64) 
             if ir_has_dst(op) == 1 && dst >= 0 && dst < nv {
                 vec_set(defs, dst, vec_get(defs, dst) + 1)
             }
-            if op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+            if op == IR_VSTORE || op == IR_MSTORE || op == IR_BSTORE || op == IR_MBSTORE ||
+               op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
                 if dst >= 0 && dst < nv { vec_set(uses, dst, vec_get(uses, dst) + 1) }
             }
             if ir_op_uses_a(op) == 1 && a >= 0 && a < nv {
@@ -201,7 +203,8 @@ fn opt_local_cse(ir: &mut VecI64, nv: i64) -> void {
         let b = vec_get(ir, p + 3)
 
         if op == IR_LABEL || op == IR_CALL || op == IR_TAILCALL ||
-           op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+           op == IR_VSTORE || op == IR_MSTORE || op == IR_BSTORE || op == IR_MBSTORE ||
+           op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
             vec_clear(&mut tbl)
             p = p + 4
             continue
@@ -306,7 +309,8 @@ fn opt_copy_and_dce(ir: &mut VecI64, nv: i64) -> void {
             let dst = vec_get(ir, p + 1)
             let a = vec_get(ir, p + 2)
             let b = vec_get(ir, p + 3)
-            if op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+            if op == IR_VSTORE || op == IR_MSTORE || op == IR_BSTORE || op == IR_MBSTORE ||
+               op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
                 if dst >= 0 && vec_get(&alias, dst) >= 0 { vec_set(ir, p + 1, vec_get(&alias, dst)) }
             }
             if ir_op_uses_a(op) == 1 && a >= 0 && vec_get(&alias, a) >= 0 {
@@ -543,7 +547,7 @@ fn opt_loops_bce_and_vec(ir: &mut VecI64, meta: &mut VecI64) -> void {
                             let hdst = vec_get(ir, hi + 1)
                             let ha = vec_get(ir, hi + 2)
                             let hb = vec_get(ir, hi + 3)
-                            if hop != IR_NOP && ir_is_pure(hop) == 1 && hop != IR_MLOAD && hop != IR_MOV &&
+                            if hop != IR_NOP && ir_is_pure(hop) == 1 && hop != IR_MLOAD && hop != IR_MBLOAD && hop != IR_MOV &&
                                hdst >= 0 && hdst < nv && vec_get(&def_in, hdst) == 1 {
                                 let mut inv = 1
                                 if ir_op_uses_a(hop) == 1 && ha >= 0 && ha < nv && vec_get(&def_in, ha) > 0 { inv = 0 }
@@ -599,8 +603,8 @@ fn opt_loops_bce_and_vec(ir: &mut VecI64, meta: &mut VecI64) -> void {
                                 let bop = vec_get(ir, b)
                                 let mut arr_v = -1
                                 let mut idx_v = -1
-                                if bop == IR_VLOAD { arr_v = vec_get(ir, b + 2)  idx_v = vec_get(ir, b + 3) }
-                                else if bop == IR_VSTORE { arr_v = vec_get(ir, b + 1)  idx_v = vec_get(ir, b + 2) }
+                                if bop == IR_VLOAD || bop == IR_BLOAD { arr_v = vec_get(ir, b + 2)  idx_v = vec_get(ir, b + 3) }
+                                else if bop == IR_VSTORE || bop == IR_BSTORE { arr_v = vec_get(ir, b + 1)  idx_v = vec_get(ir, b + 2) }
                                 if arr_v >= 0 && idx_v == iv && vec_get(&def_in, arr_v) == 0 {
                                     let mut ptr_v = -1
                                     let mut ai = 0
@@ -626,6 +630,12 @@ fn opt_loops_bce_and_vec(ir: &mut VecI64, meta: &mut VecI64) -> void {
                                     if bop == IR_VLOAD {
                                         vec_set(ir, b, IR_MLOAD)
                                         vec_set(ir, b + 2, ptr_v)
+                                    } else if bop == IR_BLOAD {
+                                        vec_set(ir, b, IR_MBLOAD)
+                                        vec_set(ir, b + 2, ptr_v)
+                                    } else if bop == IR_BSTORE {
+                                        vec_set(ir, b, IR_MBSTORE)
+                                        vec_set(ir, b + 1, ptr_v)
                                     } else {
                                         vec_set(ir, b, IR_MSTORE)
                                         vec_set(ir, b + 1, ptr_v)
@@ -766,6 +776,141 @@ fn opt_tail_calls(ir: &mut VecI64) -> void {
             }
         }
         p = p + 4
+    }
+}
+
+// Pass 0: General Cost-Based Function Inlining (leaf helpers <= 28 IR instructions)
+fn inl_can_archive(ir: &VecI64) -> i64 {
+    let n = vec_len(ir)
+    if n <= 0 || n > 112 { return 0 }
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        if op == IR_CALL || op == IR_TAILCALL || op == IR_PRINTLN_I64 || op == IR_PRINT_I64 { return 0 }
+        p = p + 4
+    }
+    return 1
+}
+
+fn inl_archive(fn_h: i64, ir: &VecI64, nv: i64, nl: i64, inl_meta: &mut VecI64, inl_data: &mut VecI64) -> void {
+    let start = vec_len(inl_data)
+    let len = vec_len(ir)
+    vec_push(inl_meta, fn_h)
+    vec_push(inl_meta, start)
+    vec_push(inl_meta, len)
+    vec_push(inl_meta, nv)
+    vec_push(inl_meta, nl)
+    let mut i = 0
+    while i < len {
+        vec_push(inl_data, vec_get(ir, i))
+        i = i + 1
+    }
+}
+
+fn opt_inline_calls(ir: &mut VecI64, meta: &mut VecI64, inl_meta: &VecI64, inl_data: &VecI64) -> void {
+    if vec_len(inl_meta) == 0 { return }
+    let self_h = vec_get(meta, 5)
+    let n = vec_len(ir)
+    let mut out = vec_new()
+    let mut pend_args = vec_new()
+    let mut did_any = 0
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+        if op == IR_ARG {
+            vec_push(&mut pend_args, a)
+            p = p + 4
+            continue
+        }
+        if op == IR_CALL && a != self_h {
+            let mut found = -1
+            let mut mi = 0
+            while mi < vec_len(inl_meta) {
+                if vec_get(inl_meta, mi) == a { found = mi  break }
+                mi = mi + 5
+            }
+            if found >= 0 {
+                let c_start = vec_get(inl_meta, found + 1)
+                let c_len = vec_get(inl_meta, found + 2)
+                let c_nv = vec_get(inl_meta, found + 3)
+                let c_nl = vec_get(inl_meta, found + 4)
+                let base_v = vec_get(meta, 0)
+                vec_set(meta, 0, base_v + c_nv)
+                let base_l = vec_get(meta, 1)
+                let ret_lbl = base_l + c_nl
+                vec_set(meta, 1, ret_lbl + 1)
+                let mut cp = 0
+                while cp < c_len {
+                    let cop = vec_get(inl_data, c_start + cp)
+                    let cd = vec_get(inl_data, c_start + cp + 1)
+                    let ca = vec_get(inl_data, c_start + cp + 2)
+                    let cb = vec_get(inl_data, c_start + cp + 3)
+                    if cop == IR_NOP {
+                        // skip
+                    } else if cop == IR_PARAM {
+                        if ca >= 0 && ca < vec_len(&pend_args) {
+                            ir_emit(&mut out, IR_MOV, base_v + cd, vec_get(&pend_args, ca), 0)
+                        }
+                    } else if cop == IR_RET {
+                        if dst >= 0 {
+                            if ca >= 0 { ir_emit(&mut out, IR_MOV, dst, base_v + ca, 0) }
+                            else { ir_emit(&mut out, IR_CONST, dst, 0, 0) }
+                        }
+                        ir_emit(&mut out, IR_JMP, -1, ret_lbl, 0)
+                    } else if cop == IR_LABEL || cop == IR_JMP {
+                        ir_emit(&mut out, cop, -1, base_l + ca, 0)
+                    } else if cop == IR_JZ || cop == IR_JNZ {
+                        ir_emit(&mut out, cop, -1, base_v + ca, base_l + cb)
+                    } else if cop == IR_JCC {
+                        let nl = base_l + (cd / 16)
+                        let ncc = cd % 16
+                        ir_emit(&mut out, IR_JCC, nl * 16 + ncc, base_v + ca, base_v + cb)
+                    } else if cop == IR_JCC_IMM {
+                        let nl = base_l + (cd / 16)
+                        let ncc = cd % 16
+                        ir_emit(&mut out, IR_JCC_IMM, nl * 16 + ncc, base_v + ca, cb)
+                    } else {
+                        let mut nd = cd
+                        if ir_has_dst(cop) == 1 || cop == IR_VSTORE || cop == IR_MSTORE ||
+                           cop == IR_BSTORE || cop == IR_MBSTORE || cop == IR_SIMD_FILL_LIN || cop == IR_SIMD_FILL_CST {
+                            if nd >= 0 { nd = base_v + nd }
+                        }
+                        let mut na = ca
+                        if ir_op_uses_a(cop) == 1 && na >= 0 { na = base_v + na }
+                        let mut nb = cb
+                        if ir_op_uses_b(cop) == 1 && nb >= 0 {
+                            if !(cop == IR_BCHK && cd == 2) { nb = base_v + nb }
+                        }
+                        ir_emit(&mut out, cop, nd, na, nb)
+                    }
+                    cp = cp + 4
+                }
+                ir_emit(&mut out, IR_LABEL, -1, ret_lbl, 0)
+                vec_clear(&mut pend_args)
+                did_any = 1
+                p = p + 4
+                continue
+            }
+        }
+        // Flush any buffered IR_ARG instructions before non-inlined op
+        if vec_len(&pend_args) > 0 {
+            let mut ai = 0
+            while ai < vec_len(&pend_args) {
+                ir_emit(&mut out, IR_ARG, -1, vec_get(&pend_args, ai), ai)
+                ai = ai + 1
+            }
+            vec_clear(&mut pend_args)
+        }
+        ir_emit(&mut out, op, dst, a, b)
+        p = p + 4
+    }
+    if did_any == 1 {
+        vec_clear(ir)
+        let mut oi = 0
+        while oi < vec_len(&out) { vec_push(ir, vec_get(&out, oi)) oi = oi + 1 }
     }
 }
 

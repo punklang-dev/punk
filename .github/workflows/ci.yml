@@ -13,7 +13,7 @@ jobs:
         run: |
           ./punk --version
           ldd ./punk 2>&1 | grep -qiE "not a dynamic executable|statically linked"
-      - name: Run 20 self-hosted suites + punk check + differential test + fixed-point bootstrap
+      - name: Run 21 self-hosted suites + ARM64 + JSON check + punk check + differential test + fixed-point bootstrap
         run: ./verify.sh
       - name: Parallel multi-core compilation check
         run: |

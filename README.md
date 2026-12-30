@@ -7,12 +7,13 @@
 **No C. No Rust. No LLVM. No `as`. No `ld`. No `libc`. No Garbage Collector.**  
 **A 100% self-hosted, 4-phase optimizing x86-64 programming language built from scratch — Python-like clarity, C/Rust machine-code speed.**
 
-[![Version](https://img.shields.io/badge/version-0.6.0-111111?style=flat-square)](docs/ROADMAP.md)
+[![Version](https://img.shields.io/badge/version-0.7.0-111111?style=flat-square)](docs/ROADMAP.md)
 [![Self-Hosted](https://img.shields.io/badge/self--hosted-100%25%20fixed%20point-00c853?style=flat-square)](#-self-hosting-fixed-point--verification)
 [![Zero Deps](https://img.shields.io/badge/deps-0%20LLVM%20%7C%200%20libc%20%7C%200%20GC-ff5252?style=flat-square)](#why-punk)
+[![Targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20UEFI%20%7C%20ESP32-7c3aed?style=flat-square)](#why-punk)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2979ff?style=flat-square)](#-license)
 
-[Quick Start](#-quick-start) · [Documentation](docs/README.md) · [Compiler Pipeline](#-how-punk-060-works) · [Benchmarks](#-benchmarks-100-honest--reproducible) · [Ecosystem](#-the-punk-ecosystem) · [Español](README.es.md)
+[Quick Start](#-quick-start) · [For LLMs (`LLMS.txt`)](LLMS.txt) · [Documentation](docs/README.md) · [VS Code Extension](editors/vscode-punk/README.md) · [Benchmarks](#-benchmarks-100-honest--reproducible) · [Ecosystem](#-the-punk-ecosystem) · [Español](README.es.md)
 
 </div>
 
@@ -22,15 +23,16 @@
 
 Modern toolchains pull gigabytes of compilers, LLVM passes, linkers, and runtimes just to print `"Hello, world!"`. **`punk` strips everything down to bare silicon — without sacrificing real compiler optimization**:
 
-- **100% Self-Hosted 4-Phase Optimizing Compiler**: Written in `punk` ([`selfhost/punkc_boot.pnk`](selfhost/punkc_boot.pnk), [`ir.pnk`](selfhost/ir.pnk), [`opt.pnk`](selfhost/opt.pnk), [`regalloc.pnk`](selfhost/regalloc.pnk), [`ir_x86.pnk`](selfhost/ir_x86.pnk)), compiling itself to a byte-for-byte **3-stage fixed point** (`stage2 == stage3`).
+- **100% Self-Hosted 4-Phase Optimizing Compiler (x86-64 & ARM64)**: Written in `punk` ([`selfhost/punkc_boot.pnk`](selfhost/punkc_boot.pnk), [`ir.pnk`](selfhost/ir.pnk), [`opt.pnk`](selfhost/opt.pnk), [`regalloc.pnk`](selfhost/regalloc.pnk), [`ir_x86.pnk`](selfhost/ir_x86.pnk), [`ir_arm64.pnk`](selfhost/ir_arm64.pnk)), compiling itself to a byte-for-byte **3-stage fixed point** (`stage2 == stage3`).
 - **Textbook General Optimizations — Zero Benchmark Tricks**:
   - Three-Address Code (TAC) IR + Control-Flow Graph (CFG) lowering
-  - Constant Folding, Algebraic Strength Reduction, Local CSE, Copy Propagation, Reverse Dest Folding, 3-Sweep DCE
-  - Branch Fusion (`JCC`/`JCC_IMM`), CFG Branch Simplification, **True `jmp rel32` Tail-Call Optimization** (verified at **500,000-deep** recursion with O(1) stack!)
-  - Natural Loop Detection, General LICM, Positivity Dataflow + **Unit/Constant/Variable-Stride Bounds-Check Elimination (BCE)**, and **128-bit SSE2 Auto-Vectorization**
+  - **General Cost-Based Function Inlining**, Constant Folding, Algebraic Strength Reduction, Local CSE, Copy Propagation, Reverse Dest Folding, 3-Sweep DCE
+  - Branch Fusion (`JCC`/`JCC_IMM`), CFG Branch Simplification, **True `jmp rel32` / `b rel26` Tail-Call Optimization** (verified at **500,000-deep** recursion with O(1) stack!)
+  - Natural Loop Detection, General LICM, Positivity Dataflow + **Unit/Constant/Variable-Stride Bounds-Check Elimination (BCE)** for both `VecI64` and **packed 1-byte `ByteBuf` (8× less RAM)**, and **128-bit SSE2 Auto-Vectorization**
   - **Poletto & Sarkar Linear Scan Register Allocator** across **11 x86-64 hardware registers** with loop-depth spill weighting & ABI coalescing hints
   - **General IR Shrink-Wrapping**, direct SIB memory addressing (`mov (%base,%idx,8)`), `lea` fusion, 16-byte loop alignment, and 2-byte short backward jumps
-- **Zero Runtime Overhead**: No `libc`, no dynamic linker (`ldd` → *not a dynamic executable*), no Garbage Collector pauses. Emits standalone **ELF64** (Linux) and **PE32+** (UEFI `BOOTX64.EFI`) binaries directly.
+- **Built for Humans & AI Agents**: Compact ~1,400-token formal spec ([`LLMS.txt`](LLMS.txt)), `< 1.5 ms` structured JSON diagnostics (`./punk check --json`), pure-`punk` JSON-RPC 2.0 LSP (`hover` + `completion`), and a zero-dependency **VS Code extension** ([`editors/vscode-punk`](editors/vscode-punk/)).
+- **Zero Runtime Overhead & Multi-Target**: Emits static **Linux x86-64 ELF64**, **Linux ARM64 (AArch64) ELF64** (`--target=arm64`), **UEFI PE32+ OS** (`--target=uefi` with FAT32 FS + `EFI_SNP` Ethernet + RTC), and **ESP32-C3 RISC-V** firmware — 0 `libc`, 0 dynamic linker, 0 GC.
 - **Instant Compilation**: Compiles & runs programs in **~1.3–2.0 ms** — **20×–45× faster** than `gcc`, `clang`, and `rustc`.
 - **Proven on Real Systems**: Powers a **3D raycasting DOOM engine** (34 KB), a **bootable UEFI graphical OS** ([`punkOS`](https://github.com/punklang-dev/punkOS)), and a **native TLS 1.3 + DOM + CSS + Flexbox + SVG + JS web browser** ([`punkWeb`](https://github.com/punklang-dev/punkWeb)).
 
@@ -38,39 +40,50 @@ Modern toolchains pull gigabytes of compilers, LLVM passes, linkers, and runtime
 
 ## ⚡ Quick Start
 
+One-line install (Linux x86-64, 0 dependencies):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/punklang-dev/punk/main/install.sh | sh
+```
+
+Or clone directly:
+
 ```bash
 git clone https://github.com/punklang-dev/punk.git
 cd punk
-./punk --version   # punk 0.6.0 (100% self-hosted 4-phase optimizing x86-64 compiler, 0 LLVM, 0 libc, 0 GC)
+./punk --version   # punk 0.7.0 (100% self-hosted 4-phase optimizing x86-64/ARM64 compiler, 0 LLVM, 0 libc, 0 GC)
 ```
 
-Write clean, zero-boilerplate `.pnk` code:
+Write clean, zero-boilerplate `.pnk` code (`if` expressions, inclusive `..=`, packed `ByteBuf` u8, and 500k TCO):
 
 ```punk
 // hello.pnk
+fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    return if x < lo { lo } else if x > hi { hi } else { x } // Auto-inlined!
+}
+
 fn tail_sum(n: i64, acc: i64) -> i64 {
     if n <= 0 { return acc }
-    return tail_sum(n - 1, acc + n) // Compiled as true jmp rel32 TCO (O(1) stack!)
+    return tail_sum(n - 1, acc + n) // True jmp rel32 / ARM64 b rel26 TCO (O(1) stack!)
 }
 
 fn main() {
-    let mut grid = vec_filled(5, 10)
-    for i in 0..5 {
-        if i == 2 { continue }
-        grid[i] += i * 3
+    let mut buf = buf_filled(10, 0) // Packed 1-byte u8 buffer (8x less RAM!)
+    for i in 1..=9 {
+        buf_set(&mut buf, i, clamp(i * 30, 50, 200))
     }
     println("500k tail sum = {}", tail_sum(500000, 0))
-    println("grid[4]       = {}", grid[4])
+    println("buf[8]        = {}", buf_get(&buf, 8))
 }
 ```
 
-Compile, check, and run natively:
+Check, compile, cross-compile to ARM64, and run natively:
 
 ```bash
-./punk check hello.pnk          # fast syntax, type & borrow check (0 codegen)
-./punk hello.pnk                # compile & run in ~1.5 ms
-./punkc hello.pnk my_app        # emit standalone ~1.3 KB static ELF64 binary
-./my_app && ldd my_app          # -> "not a dynamic executable"
+./punk check --json hello.pnk            # structured JSON diagnostics in < 1.5 ms
+./punk hello.pnk                         # compile & run in ~1.5 ms
+./punkc hello.pnk my_app                 # standalone ~1.3 KB static x86-64 ELF64 (0 libc)
+./punk --target=arm64 hello.pnk my_arm64 # standalone static ARM64 (AArch64) ELF64 (0 libc)
 ```
 
 ---
@@ -165,7 +178,7 @@ Each major project lives in its own clean repository under [**`punklang-dev`**](
 
 ## 🔁 Self-Hosting Fixed Point & Verification
 
-Run the full verification suite (**20 test suites** including 500k-deep TCO & IR optimizer verifier + `punk check` + differential numerical test against `gcc -O3` + **3-stage bootstrap fixed-point `stage2 == stage3`**):
+Run the full verification suite (**21 test suites** including `punk 0.7.0` `if`-expr / `..=` / `ByteBuf` / Inlining, 500k-deep TCO, `punk check --json`, ARM64 ELF64 target, differential numerical test against `gcc -O3`, and **3-stage bootstrap fixed-point `stage2 == stage3`**):
 
 ```bash
 ./verify.sh

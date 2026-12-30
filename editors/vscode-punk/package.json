@@ -1,0 +1,44 @@
+{
+  "name": "punk-lang",
+  "displayName": "punk Language Support",
+  "description": "Syntax highlighting, live diagnostics (`punk check --json`), and hover docs for the punk programming language (.pnk).",
+  "version": "0.7.0",
+  "publisher": "punklang-dev",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:punk"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "punk",
+        "aliases": ["punk", "pnk"],
+        "extensions": [".pnk"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "punk",
+        "scopeName": "source.punk",
+        "path": "./syntaxes/punk.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "punk Language",
+      "properties": {
+        "punk.compilerPath": {
+          "type": "string",
+          "default": "punk",
+          "description": "Path to the punk compiler binary (`punk`)."
+        }
+      }
+    }
+  }
+}

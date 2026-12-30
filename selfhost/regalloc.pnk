@@ -67,7 +67,8 @@ fn regalloc_linear_scan(ir: &VecI64, meta: &VecI64, allow_r12: i64, loc: &mut Ve
         }
         if op != IR_NOP {
             if ir_has_dst(op) == 1 { ra_touch_vreg(dst, pos, &mut lstart, &mut lend) }
-            if op == IR_VSTORE || op == IR_MSTORE || op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
+            if op == IR_VSTORE || op == IR_MSTORE || op == IR_BSTORE || op == IR_MBSTORE ||
+               op == IR_SIMD_FILL_LIN || op == IR_SIMD_FILL_CST {
                 ra_touch_vreg(dst, pos, &mut lstart, &mut lend)
             }
             if ir_op_uses_a(op) == 1 { ra_touch_vreg(a, pos, &mut lstart, &mut lend) }

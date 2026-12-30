@@ -1,0 +1,69 @@
+// ============================================================================
+// punk 0.7.0 Verification Suite:
+//   1. `if cond { e1 } else if ... { e2 } else { e3 }` expressions (IR + direct)
+//   2. Inclusive `for i in start..=end` + arbitrary `for i in start..end` + continue/break
+//   3. Packed 1-byte `ByteBuf` (buf_filled, buf_len, buf_get, buf_set + BCE hoisting)
+//   4. General Cost-Based Function Inlining (leaf helpers inlined & folded into callers)
+// ============================================================================
+
+fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    return if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn sq_plus_one(x: i64) -> i64 {
+    return x * x + 1
+}
+
+// Exercises cost-based inlining of BOTH clamp_i64 and sq_plus_one inside a hot IR loop!
+fn test_inlining_and_ranges(n: i64) -> i64 {
+    let mut sum = 0
+    for i in 1..=n {
+        if i == 5 { continue }
+        let v = clamp_i64(sq_plus_one(i), 4, 80)
+        sum += v
+    }
+    return sum
+}
+
+// Exercises packed u8 ByteBuf + BCE hoisting (IR_BLOAD/BSTORE -> IR_MBLOAD/MBSTORE)
+fn test_bytebuf_bce(b: &mut ByteBuf, n: i64) -> i64 {
+    let mut i = 0
+    while i < n {
+        buf_set(b, i, (i * 13 + 7) & 255)
+        i += 1
+    }
+    let mut total = 0
+    i = 0
+    while i < n {
+        total += buf_get(b, i)
+        i += 1
+    }
+    return total
+}
+
+fn main() -> i64 {
+    // 1. Inlining + if-expr + for 1..=10 + continue:
+    // i=1..10 (skip 5): sq+1 = 2,5,10,17,[26],37,50,65,82,101 -> clamped[4..80] = 4,5,10,17,37,50,65,80,80 = 348
+    let r1 = test_inlining_and_ranges(10)
+    assert(r1 == 348)
+
+    // 2. Direct-emitter if-expr + else if + arbitrary for start..=end
+    let mut direct_s = 0
+    for k in 3..=7 {
+        direct_s += if k % 2 == 0 { k * 10 } else { k }
+    }
+    // 3 + 40 + 5 + 60 + 7 = 115
+    assert(direct_s == 115)
+
+    // 3. Packed u8 ByteBuf (4096 bytes = 4 KB, 8x smaller than VecI64!) + BCE
+    let mut b = buf_filled(4096, 42)
+    assert(buf_len(&b) == 4096)
+    assert(buf_get(&b, 0) == 42)
+    assert(buf_get(&b, 4095) == 42)
+    let bsum = test_bytebuf_bce(&mut b, 4096)
+    // sum((i*13+7)&255 for i in range(4096)) = 16 * sum(0..255) = 16 * 32640 = 522240
+    assert(bsum == 522240)
+
+    println("PUNK 0.7.0 VERIFIER PASSED (if-expr, ..=, ByteBuf u8 BCE, cost-based inlining OK)!")
+    return 0
+}

@@ -522,6 +522,31 @@ fn hash_vec_len() -> i64 {
     h = h_ext(h, 108) h = h_ext(h, 101) h = h_ext(h, 110)
     return h
 }
+fn hash_ByteBuf() -> i64 {
+    let mut h = h4(66, 121, 116, 101)
+    h = h_ext(h, 66) h = h_ext(h, 117) h = h_ext(h, 102)
+    return h
+}
+fn hash_buf_filled() -> i64 {
+    let mut h = h4(98, 117, 102, 95)
+    h = h_ext(h, 102) h = h_ext(h, 105) h = h_ext(h, 108) h = h_ext(h, 108) h = h_ext(h, 101) h = h_ext(h, 100)
+    return h
+}
+fn hash_buf_len() -> i64 {
+    let mut h = h4(98, 117, 102, 95)
+    h = h_ext(h, 108) h = h_ext(h, 101) h = h_ext(h, 110)
+    return h
+}
+fn hash_buf_get() -> i64 {
+    let mut h = h4(98, 117, 102, 95)
+    h = h_ext(h, 103) h = h_ext(h, 101) h = h_ext(h, 116)
+    return h
+}
+fn hash_buf_set() -> i64 {
+    let mut h = h4(98, 117, 102, 95)
+    h = h_ext(h, 115) h = h_ext(h, 101) h = h_ext(h, 116)
+    return h
+}
 fn hash_argv_read() -> i64 {
     let mut h = h5(97, 114, 103, 118, 95)
     h = h_ext(h, 114) h = h_ext(h, 101) h = h_ext(h, 97) h = h_ext(h, 100)
@@ -970,6 +995,27 @@ fn skip_type(src: &VecI64, st: &mut VecI64) -> i64 {
 }
 
 fn emit_rt_builtin(code: &mut VecI64, h: i64) -> i64 {
+    if h == hash_buf_len() {
+        emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 71) emit_u8(code, 8) // mov rax, [rdi+8]
+        return 1
+    }
+    if h == hash_buf_get() {
+        // buf_get(rdi=&buf, rsi=idx): bounds-checked 1-byte unsigned load
+        emit_u8(code, 72) emit_u8(code, 59) emit_u8(code, 119) emit_u8(code, 8) // cmp rsi, [rdi+8]
+        emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4))
+        emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 7)                   // mov rax, [rdi]
+        emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 4) emit_u8(code, 48) // movzx eax, byte [rax+rsi]
+        return 1
+    }
+    if h == hash_buf_set() {
+        // buf_set(rdi=&mut buf, rsi=idx, rdx=byte): bounds-checked 1-byte store
+        emit_u8(code, 72) emit_u8(code, 59) emit_u8(code, 119) emit_u8(code, 8) // cmp rsi, [rdi+8]
+        emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4))
+        emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 7)                   // mov rax, [rdi]
+        emit_u8(code, 136) emit_u8(code, 20) emit_u8(code, 48)                  // mov byte [rax+rsi], dl
+        emit_u8(code, 49) emit_u8(code, 192)                                    // xor eax, eax
+        return 1
+    }
     if h == hash_time_ms() {
         // Inline Linux SYS_clock_gettime(CLOCK_MONOTONIC) -> monotonic ms (0 libc, 0 call/ret)
         emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 236) emit_u8(code, 16)         // sub rsp, 16
@@ -1384,6 +1430,7 @@ fn emit_rt_builtin(code: &mut VecI64, h: i64) -> i64 {
         emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 48)
         return 1
     }
+    if emit_uefi_ext_builtin(code, h) == 1 { return 1 }
     if h == hash_x11_blit_2x() {
         // Ultra-fast 320x200 -> 640x400 24-bit TrueColor X11 PutImage blitter (0 libc, <0.5ms/frame!)
         // Args: rdi=fd, rsi=drawable, rdx=gc, rcx=&fb (VecI64 of 64000 0x00RRGGBB pixels)
@@ -3114,6 +3161,39 @@ fn c_pri(src: &VecI64, st: &mut VecI64, vars: &VecI64, patches: &mut VecI64, cod
     }
     if is_alpha(ch) {
         let h = read_hash(src, st)
+        if h == hash_if() {
+            // Expression form: `if cond { e1 } else { e2 }` (supports `else if` chains!)
+            c_or(src, st, vars, patches, code)
+            emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192) // test rax, rax
+            emit_u8(code, 15) emit_u8(code, 132)
+            let ie_je = vec_len(code) emit_i32(code, 0)
+            skip_ws(src, st)
+            if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 123 {
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                c_or(src, st, vars, patches, code)
+                skip_ws(src, st)
+                if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 125 {
+                    vec_set(st, 0, vec_get(st, 0) + 1)
+                }
+            }
+            emit_u8(code, 233)
+            let ie_jmp = vec_len(code) emit_i32(code, 0)
+            patch_i32(code, ie_je, vec_len(code) - (ie_je + 4))
+            let _eh = read_hash(src, st) // consume 'else'
+            skip_ws(src, st)
+            if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 123 {
+                vec_set(st, 0, vec_get(st, 0) + 1)
+                c_or(src, st, vars, patches, code)
+                skip_ws(src, st)
+                if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 125 {
+                    vec_set(st, 0, vec_get(st, 0) + 1)
+                }
+            } else {
+                c_pri(src, st, vars, patches, code)
+            }
+            patch_i32(code, ie_jmp, vec_len(code) - (ie_jmp + 4))
+            return
+        }
         if h == hash_true() { emit_u8(code, 72) emit_u8(code, 199) emit_u8(code, 192) emit_i32(code, 1) return }
         if h == hash_false() { emit_u8(code, 72) emit_u8(code, 49) emit_u8(code, 192) return }
         skip_ws(src, st)
@@ -3385,6 +3465,31 @@ fn c_block(src: &VecI64, st: &mut VecI64, vars: &mut VecI64, patches: &mut VecI6
                 emit_store_off(code, off + 16)                                                             // v.cap
                 emit_u8(code, 88)                                                                          // pop rax (val)
                 emit_u8(code, 243) emit_u8(code, 72) emit_u8(code, 171)                                    // rep stosq
+            } else if is_vn == hash_buf_filled() {
+                // Packed u8 ByteBuf: single mmap of `n` bytes (8x less RAM than VecI64!) + hardware `rep stosb`
+                skip_ws(src, st)
+                if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 40 { vec_set(st, 0, vec_get(st, 0) + 1) }
+                c_or(src, st, vars, patches, code)
+                emit_u8(code, 80) // push n
+                skip_ws(src, st)
+                if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 44 { vec_set(st, 0, vec_get(st, 0) + 1) }
+                c_or(src, st, vars, patches, code)
+                emit_u8(code, 80) // push byte_val
+                skip_ws(src, st)
+                if vec_get(st, 0) < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 41 { vec_set(st, 0, vec_get(st, 0) + 1) }
+                let off = def_var(st, vars, vn, 24, var_add_mut(-3, is_mut))
+                emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 124) emit_u8(code, 36) emit_u8(code, 8) // mov rdi, [rsp+8] (n bytes!)
+                emit_call_rel(code, 30)                                                                    // rt_alloc(n)
+                emit_store_off(code, off)                                                                  // b.ptr
+                emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 199)                                    // mov rdi, rax
+                emit_u8(code, 88)                                                                          // pop rax (byte_val)
+                emit_u8(code, 89)                                                                          // pop rcx (n)
+                emit_u8(code, 80)                                                                          // push byte_val
+                emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 200)                                    // mov rax, rcx
+                emit_store_off(code, off + 8)                                                              // b.len
+                emit_store_off(code, off + 16)                                                             // b.cap
+                emit_u8(code, 88)                                                                          // pop rax (byte_val)
+                emit_u8(code, 243) emit_u8(code, 170)                                                      // rep stosb (1B/elem!)
             } else if is_vn == hash_bytes() {
                 // UTF-8 string literal -> owned VecI64: let s = bytes("Hola mundo!")
                 skip_ws(src, st)
@@ -3625,14 +3730,20 @@ fn c_block(src: &VecI64, st: &mut VecI64, vars: &mut VecI64, patches: &mut VecI6
             let iv_off = def_var(st, vars, iv_h, 8, 0)
             emit_store_off(code, iv_off)
             skip_ws(src, st)
-            // skip '..'
+            // skip '..' or '..='
+            let mut for_incl = 0
             if vec_get(st, 0) + 1 < vec_get(st, 1) && vec_get(src, vec_get(st, 0)) == 46 {
-                vec_set(st, 0, vec_get(st, 0) + 2)
+                if vec_get(st, 0) + 2 < vec_get(st, 1) && vec_get(src, vec_get(st, 0) + 2) == 61 {
+                    for_incl = 1
+                    vec_set(st, 0, vec_get(st, 0) + 3)
+                } else {
+                    vec_set(st, 0, vec_get(st, 0) + 2)
+                }
             }
             c_or(src, st, vars, patches, code)
             let end_off = def_var(st, vars, 0, 8, 0)
             emit_store_off(code, end_off)
-            // Layout: jmp lcond; lstep: iv += 1; lcond: cmp iv, end; jge end; body; jmp lstep; end:
+            // Layout: jmp lcond; lstep: iv += 1; lcond: cmp iv, end; jge/jg end; body; jmp lstep; end:
             // Ensures both `continue` (increments iv!) and `break` work cleanly in `for` loops!
             let old_s = vec_get(st, 6)
             let old_b = vec_get(st, 5)
@@ -3650,7 +3761,8 @@ fn c_block(src: &VecI64, st: &mut VecI64, vars: &mut VecI64, patches: &mut VecI6
             emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 193) // mov rcx, rax
             emit_load_off(code, iv_off)
             emit_u8(code, 72) emit_u8(code, 57) emit_u8(code, 200)  // cmp rax, rcx
-            emit_u8(code, 15) emit_u8(code, 141)                    // jge end
+            emit_u8(code, 15)
+            if for_incl == 1 { emit_u8(code, 143) } else { emit_u8(code, 141) } // jg (..=) or jge (..) end
             let fjz = vec_len(code) emit_i32(code, 0)
             let fjn = vec_len(code)
             skip_ws(src, st)
@@ -5307,8 +5419,12 @@ import "selfhost/ir.pnk"
 import "selfhost/opt.pnk"
 import "selfhost/regalloc.pnk"
 import "selfhost/ir_x86.pnk"
+import "selfhost/ir_arm64.pnk"
+import "selfhost/uefi_rt.pnk"
 
 fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mut VecI64, code: &mut VecI64) -> void {
+    let mut inl_meta = vec_new()
+    let mut inl_data = vec_new()
     while vec_get(st, 0) < vec_get(st, 1) {
         skip_ws(src, st)
         if vec_get(st, 0) >= vec_get(st, 1) { break }
@@ -5391,7 +5507,11 @@ fn compile_all_fns(src: &VecI64, st: &mut VecI64, fns: &mut VecI64, patches: &mu
             vec_set(st, 0, body_start + 1)
             ir_lower_block(src, st, &mut ir_vars, &mut ir_meta, &mut ir_buf)
             if vec_get(&ir_meta, 2) == 0 {
+                opt_inline_calls(&mut ir_buf, &mut ir_meta, &inl_meta, &inl_data)
                 opt_run_all(&mut ir_buf, &mut ir_meta)
+                if fname != hash_main() && inl_can_archive(&ir_buf) == 1 {
+                    inl_archive(fname, &ir_buf, vec_get(&ir_meta, 0), vec_get(&ir_meta, 1), &mut inl_meta, &mut inl_data)
+                }
                 let mut allow_r12 = 0
                 if vec_len(code) > 0 && vec_get(code, 0) == 76 { allow_r12 = 1 }
                 emit_ir_x86_64(&ir_buf, &ir_meta, allow_r12, patches, code)
@@ -5777,15 +5897,15 @@ fn build_esp32c3_image(out: &mut VecI64, rv_code: &VecI64) -> void {
     emit_u8(out, xsum & 255)
 }
 
-// Emit native UEFI x86-64 entry point (efi_main) + GOP Graphics Output Protocol initialization!
+// Emit native UEFI x86-64 entry point (efi_main) + GOP + Mouse + FAT32 FS + EFI_SNP Net + 128KB Kernel RAM!
 // Returns offset of the 4-byte `call rel32` displacement to user `main()`.
 fn emit_uefi_entry(code: &mut VecI64) -> i64 {
     // MS x64 ABI entry: rcx=ImageHandle, rdx=SystemTable, rsp is 8 mod 16
     emit_u8(code, 83) emit_u8(code, 65) emit_u8(code, 84) emit_u8(code, 65) emit_u8(code, 85)
     emit_u8(code, 65) emit_u8(code, 86) emit_u8(code, 65) emit_u8(code, 87) // push rbx,r12,r13,r14,r15 (40B -> rsp aligned!)
-    // Reserve 160B on stack: [rsp+0..31]=MS shadow, [rsp+32..103]=uefi_ctx(72B), [rsp+112]=tmp_ptr, [rsp+128..143]=GUID
-    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_i32(code, 160) // sub rsp, 160
-    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 100) emit_u8(code, 36) emit_u8(code, 32) // lea r12, [rsp+32] (uefi_ctx)
+    // Reserve 256B: [rsp+0..31]=MS shadow, [rsp+32..55]=stack args, [rsp+64..191]=uefi_ctx(128B), [rsp+192]=tmp, [rsp+200..215]=GUID
+    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_i32(code, 256) // sub rsp, 256
+    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 100) emit_u8(code, 36) emit_u8(code, 64) // lea r12, [rsp+64] (uefi_ctx)
     emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 84) emit_u8(code, 36) emit_u8(code, 32)  // [r12+32] = SystemTable
     emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 66) emit_u8(code, 96)                    // mov rax, [rdx+96] (BootServices)
     emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 40)  // [r12+40] = BootServices
@@ -5794,18 +5914,22 @@ fn emit_uefi_entry(code: &mut VecI64) -> i64 {
     emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 64) emit_i32(code, 0) // [r12+64] = 0 (btn)
     emit_u8(code, 65) emit_u8(code, 199) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 68) emit_i32(code, 3) // [r12+68] = GPU(1)|KBD(2)
     emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 72) emit_i32(code, 0) // [r12+72] = 0 (abs ptr)
-    // Store EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID at [rsp+128]
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 128) emit_i32(code, -1874679330)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 132) emit_i32(code, 1245193180)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 136) emit_i32(code, -562365546)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 140) emit_i32(code, 1783726288)
-    // Call BS->LocateProtocol(&GOP_GUID, NULL, &[rsp+120])
-    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 128) // lea rcx, [rsp+128]
+    emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 88) emit_i32(code, 0) // [r12+88] = 0 (FS)
+    emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 96) emit_i32(code, 0) // [r12+96] = 0 (Root)
+    emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 104) emit_i32(code, 0)// [r12+104]= 0 (SNP)
+    emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 112) emit_i32(code, 0)// [r12+112]= 0 (RAM128K)
+    // Store EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID at [rsp+200]
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 200) emit_i32(code, -1874679330)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 204) emit_i32(code, 1245193180)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 208) emit_i32(code, -562365546)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 212) emit_i32(code, 1783726288)
+    // Call BS->LocateProtocol(&GOP_GUID, NULL, &[rsp+192])
+    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 200) // lea rcx, [rsp+200]
     emit_u8(code, 49) emit_u8(code, 210)
-    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 120)   // lea r8, [rsp+120]
+    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 192) // lea r8, [rsp+192]
     emit_u8(code, 255) emit_u8(code, 144) emit_i32(code, 320)
-    // Populate uefi_ctx from gop = [rsp+120]
-    emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 120)
+    // Populate uefi_ctx from gop = [rsp+192]
+    emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 192)
     emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 64) emit_u8(code, 24)
     emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 72) emit_u8(code, 24)
     emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 12) emit_u8(code, 36)                      // [r12+0] = VRAM (fallback)
@@ -5829,30 +5953,29 @@ fn emit_uefi_entry(code: &mut VecI64) -> i64 {
     emit_u8(code, 73) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 40)    // mov rax, [r12+40] (BS)
     emit_u8(code, 255) emit_u8(code, 80) emit_u8(code, 40)                                        // call [rax+40] (AllocatePages)
     // Locate EFI_SIMPLE_POINTER_PROTOCOL_GUID (USB/PS2 Mouse!) -> [r12+48]
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 128) emit_i32(code, 830966919)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 132) emit_i32(code, 299174773)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 136) emit_i32(code, -1879027814)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 140) emit_i32(code, 1304510247)
-    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 128)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 200) emit_i32(code, 830966919)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 204) emit_i32(code, 299174773)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 208) emit_i32(code, -1879027814)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 212) emit_i32(code, 1304510247)
+    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 200)
     emit_u8(code, 49) emit_u8(code, 210)
     emit_u8(code, 77) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 48)    // lea r8, [r12+48]
     emit_u8(code, 73) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 40)    // mov rax, [r12+40] (BS)
     emit_u8(code, 255) emit_u8(code, 144) emit_i32(code, 320)                                     // call LocateProtocol
-    // If Mouse found (rax == 0 && [r12+48] != 0): call ptr->Reset(ptr, 0) and set bit 2 (4) in [r12+68]
     emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192)
     emit_u8(code, 15) emit_u8(code, 133)
     let em_nm = vec_len(code) emit_i32(code, 0)
     emit_u8(code, 73) emit_u8(code, 139) emit_u8(code, 76) emit_u8(code, 36) emit_u8(code, 48)    // mov rcx, [r12+48]
-    emit_u8(code, 49) emit_u8(code, 210)                                                          // xor edx, edx (ExtendedVerification=0)
+    emit_u8(code, 49) emit_u8(code, 210)                                                          // xor edx, edx
     emit_u8(code, 255) emit_u8(code, 17)                                                          // call [rcx+0] (Reset)
     emit_u8(code, 65) emit_u8(code, 131) emit_u8(code, 76) emit_u8(code, 36) emit_u8(code, 68) emit_u8(code, 4) // or dword [r12+68], 4
     patch_i32(code, em_nm, vec_len(code) - (em_nm + 4))
     // Locate EFI_ABSOLUTE_POINTER_PROTOCOL_GUID (USB Tablet / Touchscreen!) -> [r12+72]
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 128) emit_i32(code, -1923493077)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 132) emit_i32(code, 1256834645)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 136) emit_i32(code, 1509037467)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 140) emit_i32(code, 1126865156)
-    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 128)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 200) emit_i32(code, -1923493077)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 204) emit_i32(code, 1256834645)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 208) emit_i32(code, 1509037467)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 212) emit_i32(code, 1126865156)
+    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 200)
     emit_u8(code, 49) emit_u8(code, 210)
     emit_u8(code, 77) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 72)    // lea r8, [r12+72]
     emit_u8(code, 73) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 40)    // mov rax, [r12+40] (BS)
@@ -5866,44 +5989,46 @@ fn emit_uefi_entry(code: &mut VecI64) -> i64 {
     emit_u8(code, 65) emit_u8(code, 131) emit_u8(code, 76) emit_u8(code, 36) emit_u8(code, 68) emit_u8(code, 4) // or dword [r12+68], 4
     patch_i32(code, em_na, vec_len(code) - (em_na + 4))
     // Probe EFI_USB2_HC_PROTOCOL (bit 3 = 8)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 128) emit_i32(code, 1047810598)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 132) emit_i32(code, 1169594392)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 136) emit_i32(code, -841503582)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 140) emit_i32(code, -1130198258)
-    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 128)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 200) emit_i32(code, 1047810598)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 204) emit_i32(code, 1169594392)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 208) emit_i32(code, -841503582)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 212) emit_i32(code, -1130198258)
+    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 200)
     emit_u8(code, 49) emit_u8(code, 210)
-    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 120)
+    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 192)
     emit_u8(code, 73) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 40)
     emit_u8(code, 255) emit_u8(code, 144) emit_i32(code, 320)
     emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192)
     emit_u8(code, 117) emit_u8(code, 6)
     emit_u8(code, 65) emit_u8(code, 131) emit_u8(code, 76) emit_u8(code, 36) emit_u8(code, 68) emit_u8(code, 8)
-    // Probe EFI_SIMPLE_FILE_SYSTEM_PROTOCOL (bit 4 = 16)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 128) emit_i32(code, -1773249758)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 132) emit_i32(code, 299000921)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 136) emit_i32(code, -1610598002)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 140) emit_i32(code, 997353929)
-    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 128)
+    // Locate EFI_SIMPLE_FILE_SYSTEM_PROTOCOL (bit 4 = 16) -> [r12+88]
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 200) emit_i32(code, -1773249758)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 204) emit_i32(code, 299000921)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 208) emit_i32(code, -1610598002)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 212) emit_i32(code, 997353929)
+    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 200)
     emit_u8(code, 49) emit_u8(code, 210)
-    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 120)
+    emit_u8(code, 77) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 88)    // lea r8, [r12+88]
     emit_u8(code, 73) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 40)
     emit_u8(code, 255) emit_u8(code, 144) emit_i32(code, 320)
     emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192)
     emit_u8(code, 117) emit_u8(code, 6)
     emit_u8(code, 65) emit_u8(code, 131) emit_u8(code, 76) emit_u8(code, 36) emit_u8(code, 68) emit_u8(code, 16)
-    // Probe EFI_SIMPLE_NETWORK_PROTOCOL (bit 5 = 32)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 128) emit_i32(code, -1583861063)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 132) emit_i32(code, 299084837)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 136) emit_i32(code, -1879036518)
-    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 140) emit_i32(code, 1304510247)
-    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 128)
+    // Locate EFI_SIMPLE_NETWORK_PROTOCOL (bit 5 = 32) -> [r12+104]
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 200) emit_i32(code, -1583861063)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 204) emit_i32(code, 299084837)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 208) emit_i32(code, -1879036518)
+    emit_u8(code, 199) emit_u8(code, 132) emit_u8(code, 36) emit_i32(code, 212) emit_i32(code, 1304510247)
+    emit_u8(code, 72) emit_u8(code, 141) emit_u8(code, 140) emit_u8(code, 36) emit_i32(code, 200)
     emit_u8(code, 49) emit_u8(code, 210)
-    emit_u8(code, 76) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 120)
+    emit_u8(code, 77) emit_u8(code, 141) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 104)   // lea r8, [r12+104]
     emit_u8(code, 73) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 40)
     emit_u8(code, 255) emit_u8(code, 144) emit_i32(code, 320)
     emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192)
     emit_u8(code, 117) emit_u8(code, 6)
     emit_u8(code, 65) emit_u8(code, 131) emit_u8(code, 76) emit_u8(code, 36) emit_u8(code, 68) emit_u8(code, 32)
+    // Allocate 128KB kernel RAM, open FAT32 root volume, and initialize EFI_SNP Ethernet NIC!
+    emit_uefi_post_init(code)
     // Disable UEFI 5-minute watchdog timer: BS->SetWatchdogTimer(0, 0, 0, NULL) at [BS + 256]
     emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 49) emit_u8(code, 210)
     emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 192) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 201)
@@ -5915,7 +6040,7 @@ fn emit_uefi_entry(code: &mut VecI64) -> i64 {
     emit_i32(code, 0)
     // Return EFI_SUCCESS (0)
     emit_u8(code, 49) emit_u8(code, 192)
-    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 196) emit_i32(code, 160) // add rsp, 160
+    emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 196) emit_i32(code, 256) // add rsp, 256
     emit_u8(code, 65) emit_u8(code, 95) emit_u8(code, 65) emit_u8(code, 94)
     emit_u8(code, 65) emit_u8(code, 93) emit_u8(code, 65) emit_u8(code, 92) emit_u8(code, 91)
     emit_u8(code, 195) // ret
@@ -6024,10 +6149,8 @@ fn build_target_out(out: &mut VecI64, code: &VecI64, target: i64, ret_val: i64, 
         return
     }
     if target == 4 {
-        // Bare-metal ARM64 AArch64: movz x0, #(ret_val & 65535); ret
-        let a64_movz = (-763363328) | ((ret_val & 65535) << 5)
-        emit_i32(out, a64_movz)
-        emit_i32(out, -698351616)
+        // Real Native ARM64 (AArch64) ELF64 Backend (via 4-phase IR + Optimizer!)
+        compile_arm64_elf64(src, out)
         return
     }
     if target == 5 {
@@ -6432,12 +6555,12 @@ fn main() -> i64 {
 
     // Subcommands: --version / --help / check / ast / init / build / fmt / test
     if vec_len(&a1) == 9 && vec_get(&a1, 0) == 45 && vec_get(&a1, 1) == 45 && vec_get(&a1, 2) == 118 {
-        println("punk 0.6.0 (100% self-hosted 4-phase optimizing x86-64 compiler, 0 LLVM, 0 libc, 0 GC)")
+        println("punk 0.7.0 (100% self-hosted 4-phase optimizing x86-64/ARM64 compiler, 0 LLVM, 0 libc, 0 GC)")
         return 0
     }
     if vec_len(&a1) == 6 && vec_get(&a1, 0) == 45 && vec_get(&a1, 1) == 45 && vec_get(&a1, 2) == 104 {
         println("Usage: punk <file.pnk> [output_bin]")
-        println("       punk check <file.pnk> | punk test <file.pnk> | punk fmt <file.pnk> | punk ast <file.pnk>")
+        println("       punk check [--json] <file.pnk> | punk test <file.pnk> | punk fmt <file.pnk> | punk ast <file.pnk>")
         println("       punk --target=elf|bin|wasm|rv32|arm64|pe32|macho|esp32c3|uefi <in.pnk> <out>")
         println("       punk init | punk build | punk --version")
         return 0
@@ -6498,14 +6621,23 @@ fn main() -> i64 {
     let mut target = 0
     let mut test_mode = 0
     let mut check_mode = 0
+    let mut json_mode = 0
     let mut arg_in = 1
     let mut arg_out = 2
 
-    // Subcommand: ./punk check <file.pnk> (validate syntax/types/borrows/symbols without emitting)
+    // Subcommand: ./punk check [--json] <file.pnk> (validate syntax/types/borrows/symbols without emitting)
     if vec_len(&a1) == 5 && vec_get(&a1, 0) == 99 && vec_get(&a1, 1) == 104 && vec_get(&a1, 2) == 101 && vec_get(&a1, 3) == 99 && vec_get(&a1, 4) == 107 {
         if ac < 3 { return 1 }
         check_mode = 1
-        arg_in = 2
+        let mut a2 = vec_new()
+        argv_read(2, &mut a2)
+        if vec_len(&a2) == 6 && vec_get(&a2, 0) == 45 && vec_get(&a2, 1) == 45 && vec_get(&a2, 2) == 106 {
+            if ac < 4 { return 1 }
+            json_mode = 1
+            arg_in = 3
+        } else {
+            arg_in = 2
+        }
         arg_out = 99
     } else if vec_len(&a1) == 4 && vec_get(&a1, 0) == 116 && vec_get(&a1, 1) == 101 && vec_get(&a1, 2) == 115 && vec_get(&a1, 3) == 116 {
         if ac < 3 { return 1 }
@@ -6589,7 +6721,7 @@ fn main() -> i64 {
 
     let mut fns = vec_new()
     let mut patches = vec_new()
-    if target != 3 && target != 7 {
+    if target != 3 && target != 4 && target != 7 {
         compile_all_fns(&src, &mut st, &mut fns, &mut patches, &mut code)
     }
 
@@ -6619,14 +6751,23 @@ fn main() -> i64 {
         }
         i = i + 3
     }
-    if vec_get(&st, 7) != 0 { return 4 }
+    if vec_get(&st, 7) != 0 {
+        if json_mode == 1 {
+            println("{\"ok\":false,\"version\":\"0.7.0\",\"errors\":{}}", vec_get(&st, 7))
+        }
+        return 4
+    }
 
     let mut out_bin = vec_new()
     let mut pret = 0
     if target == 2 || target == 4 { pret = eval_portable_ret(&src) }
     build_target_out(&mut out_bin, &code, target, pret, &src)
     if check_mode == 1 {
-        println("CHECK OK ({} bytes, 0 errors)", vec_len(&out_bin))
+        if json_mode == 1 {
+            println("{\"ok\":true,\"version\":\"0.7.0\",\"bytes\":{},\"errors\":0}", vec_len(&out_bin))
+        } else {
+            println("CHECK OK ({} bytes, 0 errors)", vec_len(&out_bin))
+        }
         return 0
     }
     let w = fs_write_vpath(&out_path, &out_bin)

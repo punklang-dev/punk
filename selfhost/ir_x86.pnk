@@ -738,6 +738,32 @@ fn emit_ir_x86_64(ir: &VecI64, meta: &VecI64, allow_r12: i64, patches: &mut VecI
             let irx = ir_as_reg(code, &loc, a, 1)
             let vr = ir_as_reg(code, &loc, b, 2)
             x86_mem_sib8(code, 137, vr, br, irx)
+        } else if op == IR_BLOAD {
+            ir_load_to(code, &loc, a, 0)
+            ir_load_to(code, &loc, b, 1)
+            emit_u8(code, 72) emit_u8(code, 59) emit_u8(code, 72) emit_u8(code, 8)
+            emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4))
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 0)
+            emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 4) emit_u8(code, 8) // movzx eax, byte [rax+rcx]
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_BSTORE {
+            ir_load_to(code, &loc, dst, 0)
+            ir_load_to(code, &loc, a, 1)
+            ir_load_to(code, &loc, b, 2)
+            emit_u8(code, 72) emit_u8(code, 59) emit_u8(code, 72) emit_u8(code, 8)
+            emit_u8(code, 15) emit_u8(code, 131) emit_i32(code, 209 - (vec_len(code) + 4))
+            emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 0)
+            emit_u8(code, 136) emit_u8(code, 20) emit_u8(code, 8)                 // mov byte [rax+rcx], dl
+        } else if op == IR_MBLOAD {
+            ir_load_to(code, &loc, a, 0)
+            ir_load_to(code, &loc, b, 1)
+            emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 4) emit_u8(code, 8) // movzx eax, byte [rax+rcx]
+            ir_store_from(code, &loc, dst, 0)
+        } else if op == IR_MBSTORE {
+            ir_load_to(code, &loc, dst, 0)
+            ir_load_to(code, &loc, a, 1)
+            ir_load_to(code, &loc, b, 2)
+            emit_u8(code, 136) emit_u8(code, 20) emit_u8(code, 8)                 // mov byte [rax+rcx], dl
         } else if op == IR_SIMD_FILL_CST {
             let dl = vec_get(&loc, dst)
             let al = vec_get(&loc, a)

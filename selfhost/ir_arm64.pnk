@@ -1,0 +1,476 @@
+// ============================================================================
+// punk Native Optimizing Compiler — Phase 4B: ARM64 (AArch64) IR Code Generator
+// Compiles optimized 3-address IR (ir.pnk + opt.pnk) directly to native 32-bit
+// ARM64 machine code and standalone Linux AArch64 ELF64 executables (0 libc!).
+// ============================================================================
+
+fn a64_emit(code: &mut VecI64, inst: i64) -> void {
+    emit_i32(code, inst)
+}
+
+// Move 64-bit immediate into ARM64 register `rd` (0..30) using movz + movk
+fn a64_mov_imm(code: &mut VecI64, rd: i64, val: i64) -> void {
+    if val >= 0 && val <= 65535 {
+        // movz x<rd>, #val
+        a64_emit(code, (-763363328) | ((val & 65535) << 5) | (rd & 31))
+        return
+    }
+    if val < 0 && val >= -65536 {
+        // movn x<rd>, #(~val & 65535)
+        let inv = (~val) & 65535
+        a64_emit(code, (-1837105152) | (inv << 5) | (rd & 31))
+        return
+    }
+    let w0 = val & 65535
+    let w1 = (val >> 16) & 65535
+    let w2 = (val >> 32) & 65535
+    let w3 = (val >> 48) & 65535
+    a64_emit(code, (-763363328) | (w0 << 5) | (rd & 31))                        // movz lsl #0
+    if w1 != 0 { a64_emit(code, (-226492416) | (1 << 21) | (w1 << 5) | (rd & 31)) } // movk lsl #16
+    if w2 != 0 { a64_emit(code, (-226492416) | (2 << 21) | (w2 << 5) | (rd & 31)) } // movk lsl #32
+    if w3 != 0 { a64_emit(code, (-226492416) | (3 << 21) | (w3 << 5) | (rd & 31)) } // movk lsl #48
+}
+
+// mov x<rd>, x<rm>  ==  orr x<rd>, xzr, x<rm>  (0xAA0003E0 | rm<<16 | rd)
+fn a64_mov_rr(code: &mut VecI64, rd: i64, rm: i64) -> void {
+    if rd == rm { return }
+    a64_emit(code, (-1442839584) | ((rm & 31) << 16) | (rd & 31))
+}
+
+// Load vreg `v` from frame slot [x29, #-(v+1)*8] -> x<rd> (using ldur x<rd>, [x29, #off] or sub+ldr)
+fn a64_load_v(code: &mut VecI64, v: i64, rd: i64) -> void {
+    let off = (v + 1) * 8
+    if off <= 255 {
+        // ldur x<rd>, [x29, #-off]: 0xF8400000 | ((-off)&511)<<12 | 29<<5 | rd
+        let imm9 = (0 - off) & 511
+        a64_emit(code, (-130023424) | (imm9 << 12) | (29 << 5) | (rd & 31))
+    } else {
+        // sub x16, x29, #off; ldr x<rd>, [x16]
+        a64_emit(code, (-788529152) | ((off & 4095) << 10) | (29 << 5) | 16)
+        a64_emit(code, (-113246208) | (16 << 5) | (rd & 31))
+    }
+}
+
+// Store x<rt> into frame slot [x29, #-(v+1)*8]
+fn a64_store_v(code: &mut VecI64, v: i64, rt: i64) -> void {
+    let off = (v + 1) * 8
+    if off <= 255 {
+        // stur x<rt>, [x29, #-off]: 0xF8000000 | ((-off)&511)<<12 | 29<<5 | rt
+        let imm9 = (0 - off) & 511
+        a64_emit(code, (-134217728) | (imm9 << 12) | (29 << 5) | (rt & 31))
+    } else {
+        a64_emit(code, (-788529152) | ((off & 4095) << 10) | (29 << 5) | 16)
+        a64_emit(code, (-117440512) | (16 << 5) | (rt & 31))
+    }
+}
+
+// ARM64 condition code mapping from punk IR cc (0=EQ,1=NE,2=LT,3=LE,4=GT,5=GE,6=HS,7=HI)
+fn a64_cc_bits(cc: i64) -> i64 {
+    if cc == 0 { return 0 }  // eq
+    if cc == 1 { return 1 }  // ne
+    if cc == 2 { return 11 } // lt
+    if cc == 3 { return 13 } // le
+    if cc == 4 { return 12 } // gt
+    if cc == 6 { return 2 }  // hs (unsigned >=)
+    if cc == 7 { return 8 }  // hi (unsigned >)
+    return 10                // ge
+}
+
+// Emit Linux AArch64 runtime: _start (calls main, then svc #0 SYS_exit=93) + rt_print_i64 (svc #0 SYS_write=64)
+// Returns [main_bl_off, print_i64_off, print_nl_off]
+fn emit_arm64_runtime(code: &mut VecI64, rt_offs: &mut VecI64) -> void {
+    // 0: _start: bl main (patched later); mov x8, #93; svc #0
+    let main_bl = vec_len(code)
+    a64_emit(code, (-1811939328))            // bl +0 (0x94000000)
+    a64_mov_imm(code, 8, 93)                 // mov x8, #93 (SYS_exit)
+    a64_emit(code, -738197503)               // svc #0 (0xD4000001)
+
+    // rt_print_i64(x0 = signed i64): converts x0 to decimal on stack & writes to fd=1 via svc #0
+    let print_i64_off = vec_len(code)
+    // sub sp, sp, #64 (0xD10103FF)
+    a64_emit(code, -788462593)
+    // mov x1, x0 (val); mov x2, #0 (neg flag); add x3, sp, #48 (end ptr); mov x4, x3 (cur ptr)
+    a64_mov_rr(code, 1, 0)
+    a64_mov_imm(code, 2, 0)
+    a64_emit(code, (-1862270976) | (48 << 10) | (31 << 5) | 3) // add x3, sp, #48
+    a64_mov_rr(code, 4, 3)
+    // cmp x1, #0 (0xF100003F); b.ge +3 (skip neg)
+    a64_emit(code, (-251658240) | (1 << 5) | 31)
+    a64_emit(code, 1409286250)               // b.ge +3 insts (0x5400006A)
+    a64_mov_imm(code, 2, 1)                  // neg = 1
+    a64_emit(code, (-889192448) | (1 << 16) | (31 << 5) | 1) // sub x1, xzr, x1
+    // mov x5, #10
+    a64_mov_imm(code, 5, 10)
+    // loop: udiv x6, x1, x5; msub x7, x6, x5, x1; add x7, x7, #48; sub x4, x4, #1; strb w7, [x4]; mov x1, x6; cbnz x1, loop
+    a64_emit(code, (-1698691072) | (5 << 16) | (1 << 5) | 6)  // udiv x6, x1, x5 (0x9AC50826)
+    a64_emit(code, (-1694466048) | (5 << 16) | (1 << 10) | (6 << 5) | 7) // msub x7, x6, x5, x1 (0x9B0584C7)
+    a64_emit(code, (-1862270976) | (48 << 10) | (7 << 5) | 7) // add x7, x7, #48
+    a64_emit(code, (-788529152) | (1 << 10) | (4 << 5) | 4)   // sub x4, x4, #1
+    a64_emit(code, 956301312 | (4 << 5) | 7)                  // strb w7, [x4] (0x39000087)
+    a64_mov_rr(code, 1, 6)
+    a64_emit(code, -1241514175)                               // cbnz x1, -6 insts
+    // if neg != 0: emit '-' (45)
+    a64_emit(code, -1275068286)                               // cbz x2, +4 insts
+    a64_mov_imm(code, 7, 45)
+    a64_emit(code, (-788529152) | (1 << 10) | (4 << 5) | 4)   // sub x4, x4, #1
+    a64_emit(code, 956301312 | (4 << 5) | 7)                  // strb w7, [x4]
+    // write(1, x4, x3 - x4)
+    a64_mov_imm(code, 0, 1)
+    a64_mov_rr(code, 1, 4)
+    a64_emit(code, (-889192448) | (4 << 16) | (3 << 5) | 2)   // sub x2, x3, x4
+    a64_mov_imm(code, 8, 64)                                  // SYS_write = 64
+    a64_emit(code, -738197503)                                // svc #0
+    // add sp, sp, #64; ret
+    a64_emit(code, -1862204417)                               // add sp, sp, #64 (0x910103FF)
+    a64_emit(code, -698416192)                                // ret (0xD65F03C0)
+
+    // rt_print_nl(): prints '\n' (10) to fd=1
+    let print_nl_off = vec_len(code)
+    a64_emit(code, -788511745)                                // sub sp, sp, #16 (0xD10043FF)
+    a64_mov_imm(code, 7, 10)
+    a64_emit(code, 956301312 | (31 << 5) | 7)                 // strb w7, [sp]
+    a64_mov_imm(code, 0, 1)
+    a64_emit(code, (-1862270976) | (31 << 5) | 1)             // add x1, sp, #0 (mov x1, sp)
+    a64_mov_imm(code, 2, 1)
+    a64_mov_imm(code, 8, 64)
+    a64_emit(code, -738197503)                                // svc #0
+    a64_emit(code, -1862253569)                               // add sp, sp, #16 (0x910043FF)
+    a64_emit(code, -698416192)                                // ret
+
+    vec_push(rt_offs, main_bl)
+    vec_push(rt_offs, print_i64_off)
+    vec_push(rt_offs, print_nl_off)
+}
+
+// Emit one optimized IR function to native 32-bit ARM64 AArch64 machine code!
+fn emit_ir_arm64(ir: &VecI64, meta: &VecI64, rt_offs: &VecI64, patches: &mut VecI64, code: &mut VecI64) -> void {
+    let nv = vec_get(meta, 0)
+    let nl = vec_get(meta, 1)
+    let n = vec_len(ir)
+
+    // 16-byte aligned frame size (max 4080 bytes)
+    let mut fsz = (nv + 2) * 8
+    if (fsz % 16) != 0 { fsz = fsz + (16 - (fsz % 16)) }
+    if fsz < 16 { fsz = 16 }
+
+    // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, #fsz
+    a64_emit(code, -1447068675)                                 // stp x29, x30, [sp, #-16]! (0xA9BF7BFD)
+    a64_emit(code, (-1862270976) | (31 << 5) | 29)              // mov x29, sp
+    a64_emit(code, (-788529152) | ((fsz & 4095) << 10) | (31 << 5) | 31) // sub sp, sp, #fsz
+
+    let mut lbl_off = vec_filled(nl + 4, -1)
+    let mut br_patches = vec_new() // triples [code_byte_off, lbl, kind(0=b, 1=b.cc, 2=cbz/cbnz)]
+    let mut call_args = vec_new()
+
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+
+        if op == IR_NOP {
+            // skipped
+        } else if op == IR_LABEL {
+            vec_set(&mut lbl_off, a, vec_len(code))
+        } else if op == IR_PARAM {
+            a64_store_v(code, dst, a) // incoming ABI reg x0..x5 -> vreg slot
+        } else if op == IR_CONST {
+            a64_mov_imm(code, 9, a)
+            a64_store_v(code, dst, 9)
+        } else if op == IR_MOV {
+            a64_load_v(code, a, 9)
+            a64_store_v(code, dst, 9)
+        } else if op == IR_ADD || op == IR_SUB || op == IR_MUL || op == IR_DIV || op == IR_MOD ||
+                  op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_SHL || op == IR_SHR {
+            a64_load_v(code, a, 9)
+            a64_load_v(code, b, 10)
+            if op == IR_ADD { a64_emit(code, (-1962934272) | (10 << 16) | (9 << 5) | 9) }       // add x9, x9, x10
+            else if op == IR_SUB { a64_emit(code, (-889192448) | (10 << 16) | (9 << 5) | 9) }   // sub x9, x9, x10
+            else if op == IR_MUL { a64_emit(code, (-1694467072) | (10 << 16) | (9 << 5) | 9) }  // mul x9, x9, x10
+            else if op == IR_DIV { a64_emit(code, (-1698690048) | (10 << 16) | (9 << 5) | 9) }  // sdiv x9, x9, x10
+            else if op == IR_MOD {
+                a64_emit(code, (-1698690048) | (10 << 16) | (9 << 5) | 11)                      // sdiv x11, x9, x10
+                a64_emit(code, (-1694466048) | (10 << 16) | (9 << 10) | (11 << 5) | 9)          // msub x9, x11, x10, x9
+            }
+            else if op == IR_AND { a64_emit(code, (-1979711488) | (10 << 16) | (9 << 5) | 9) }  // and x9, x9, x10
+            else if op == IR_OR  { a64_emit(code, (-1442840576) | (10 << 16) | (9 << 5) | 9) }  // orr x9, x9, x10
+            else if op == IR_XOR { a64_emit(code, (-905969664) | (10 << 16) | (9 << 5) | 9) }   // eor x9, x9, x10
+            else if op == IR_SHL { a64_emit(code, (-1698684928) | (10 << 16) | (9 << 5) | 9) }  // lslv x9, x9, x10
+            else { a64_emit(code, (-1698682880) | (10 << 16) | (9 << 5) | 9) }                  // asrv x9, x9, x10
+            a64_store_v(code, dst, 9)
+        } else if op == IR_ADD_IMM || op == IR_MUL_IMM || op == IR_DIV_IMM || op == IR_MOD_IMM ||
+                  op == IR_AND_IMM || op == IR_OR_IMM || op == IR_XOR_IMM || op == IR_SHL_IMM || op == IR_SHR_IMM {
+            a64_load_v(code, a, 9)
+            a64_mov_imm(code, 10, b)
+            if op == IR_ADD_IMM { a64_emit(code, (-1962934272) | (10 << 16) | (9 << 5) | 9) }
+            else if op == IR_MUL_IMM { a64_emit(code, (-1694467072) | (10 << 16) | (9 << 5) | 9) }
+            else if op == IR_DIV_IMM { a64_emit(code, (-1698690048) | (10 << 16) | (9 << 5) | 9) }
+            else if op == IR_MOD_IMM {
+                a64_emit(code, (-1698690048) | (10 << 16) | (9 << 5) | 11)
+                a64_emit(code, (-1694466048) | (10 << 16) | (9 << 10) | (11 << 5) | 9)
+            }
+            else if op == IR_AND_IMM { a64_emit(code, (-1979711488) | (10 << 16) | (9 << 5) | 9) }
+            else if op == IR_OR_IMM  { a64_emit(code, (-1442840576) | (10 << 16) | (9 << 5) | 9) }
+            else if op == IR_XOR_IMM { a64_emit(code, (-905969664) | (10 << 16) | (9 << 5) | 9) }
+            else if op == IR_SHL_IMM { a64_emit(code, (-1698684928) | (10 << 16) | (9 << 5) | 9) }
+            else { a64_emit(code, (-1698682880) | (10 << 16) | (9 << 5) | 9) }
+            a64_store_v(code, dst, 9)
+        } else if op == IR_NEG {
+            a64_load_v(code, a, 9)
+            a64_emit(code, (-889192448) | (9 << 16) | (31 << 5) | 9) // sub x9, xzr, x9
+            a64_store_v(code, dst, 9)
+        } else if op == IR_BNOT {
+            a64_load_v(code, a, 9)
+            a64_emit(code, (-1440742432) | (9 << 16) | 9)             // orn x9, xzr, x9 (mvn)
+            a64_store_v(code, dst, 9)
+        } else if op == IR_NOT {
+            a64_load_v(code, a, 9)
+            a64_emit(code, (-251658240) | (9 << 5) | 31)              // subs xzr, x9, #0
+            a64_emit(code, (-1700853792) | (1 << 12) | 9)             // cset x9, eq
+            a64_store_v(code, dst, 9)
+        } else if op == IR_MIN || op == IR_MAX {
+            a64_load_v(code, a, 9)
+            a64_load_v(code, b, 10)
+            a64_emit(code, (-352321536) | (10 << 16) | (9 << 5) | 31) // cmp x9, x10
+            let mut cc = 11 // lt (min)
+            if op == IR_MAX { cc = 12 } // gt (max)
+            // csel x9, x9, x10, cc: 0x9A800000 | rm<<16 | cc<<12 | rn<<5 | rd
+            a64_emit(code, (-1702887424) | (10 << 16) | (cc << 12) | (9 << 5) | 9)
+            a64_store_v(code, dst, 9)
+        } else if op >= IR_EQ && op <= IR_GE {
+            a64_load_v(code, a, 9)
+            a64_load_v(code, b, 10)
+            a64_emit(code, (-352321536) | (10 << 16) | (9 << 5) | 31) // cmp x9, x10
+            let inv_cc = a64_cc_bits(ir_invert_cc(op - IR_EQ))
+            a64_emit(code, (-1700853792) | (inv_cc << 12) | 9)        // cset x9, cc
+            a64_store_v(code, dst, 9)
+        } else if op == IR_JMP {
+            vec_push(&mut br_patches, vec_len(code))
+            vec_push(&mut br_patches, a)
+            vec_push(&mut br_patches, 0)
+            a64_emit(code, 335544320) // b +0 (0x14000000)
+        } else if op == IR_JZ || op == IR_JNZ {
+            a64_load_v(code, a, 9)
+            vec_push(&mut br_patches, vec_len(code))
+            vec_push(&mut br_patches, b)
+            vec_push(&mut br_patches, 2)
+            if op == IR_JZ { a64_emit(code, (-1275068416) | 9) }      // cbz x9, +0 (0xB4000009)
+            else { a64_emit(code, (-1258291200) | 9) }                // cbnz x9, +0 (0xB5000009)
+        } else if op == IR_JCC || op == IR_JCC_IMM {
+            let lbl = dst / 16
+            let cc = a64_cc_bits(dst % 16)
+            a64_load_v(code, a, 9)
+            if op == IR_JCC { a64_load_v(code, b, 10) } else { a64_mov_imm(code, 10, b) }
+            a64_emit(code, (-352321536) | (10 << 16) | (9 << 5) | 31) // cmp x9, x10
+            vec_push(&mut br_patches, vec_len(code))
+            vec_push(&mut br_patches, lbl)
+            vec_push(&mut br_patches, 1)
+            a64_emit(code, 1409286144 | cc)                           // b.cc +0 (0x54000000 | cc)
+        } else if op == IR_ARG {
+            vec_push(&mut call_args, a)
+        } else if op == IR_CALL || op == IR_TAILCALL {
+            let ac = vec_len(&call_args)
+            let mut ai = 0
+            while ai < ac {
+                a64_load_v(code, vec_get(&call_args, ai), ai) // x0..x5
+                ai = ai + 1
+            }
+            vec_clear(&mut call_args)
+            if op == IR_TAILCALL {
+                // True ARM64 TCO: tear down frame and branch directly via `b rel26`!
+                a64_emit(code, (-1862270976) | (29 << 5) | 31)       // mov sp, x29
+                a64_emit(code, -1463714819)                          // ldp x29, x30, [sp], #16 (0xA8C17BFD)
+                vec_push(patches, a)
+                vec_push(patches, vec_len(code))
+                vec_push(patches, 1) // 1 = b (tailcall)
+                a64_emit(code, 335544320)                            // b +0
+            } else {
+                vec_push(patches, a)
+                vec_push(patches, vec_len(code))
+                vec_push(patches, 0) // 0 = bl (call)
+                a64_emit(code, -1811939328)                          // bl +0
+                if dst >= 0 { a64_store_v(code, dst, 0) }
+            }
+        } else if op == IR_PRINTLN_I64 || op == IR_PRINT_I64 {
+            a64_load_v(code, a, 0)
+            let rel_p = (vec_get(rt_offs, 1) - vec_len(code)) / 4
+            a64_emit(code, (-1811939328) | (rel_p & 67108863))       // bl rt_print_i64
+            if op == IR_PRINTLN_I64 {
+                let rel_nl = (vec_get(rt_offs, 2) - vec_len(code)) / 4
+                a64_emit(code, (-1811939328) | (rel_nl & 67108863))  // bl rt_print_nl
+            }
+        } else if op == IR_RET {
+            if a >= 0 { a64_load_v(code, a, 0) } else { a64_mov_imm(code, 0, 0) }
+            a64_emit(code, (-1862270976) | (29 << 5) | 31)           // mov sp, x29
+            a64_emit(code, -1463714819)                              // ldp x29, x30, [sp], #16
+            a64_emit(code, -698416192)                               // ret
+        }
+        p = p + 4
+    }
+
+    // Default fallthrough return 0
+    a64_mov_imm(code, 0, 0)
+    a64_emit(code, (-1862270976) | (29 << 5) | 31)
+    a64_emit(code, -1463714819)
+    a64_emit(code, -698416192)
+
+    // Patch all internal CFG branches (b, b.cc, cbz/cbnz)
+    let mut bi = 0
+    while bi < vec_len(&br_patches) {
+        let pat = vec_get(&br_patches, bi)
+        let lbl = vec_get(&br_patches, bi + 1)
+        let kind = vec_get(&br_patches, bi + 2)
+        let toff = vec_get(&lbl_off, lbl)
+        if toff >= 0 {
+            let delta = (toff - pat) / 4
+            let orig = (vec_get(code, pat) & 255) | ((vec_get(code, pat + 1) & 255) << 8) |
+                       ((vec_get(code, pat + 2) & 255) << 16) | ((vec_get(code, pat + 3) & 255) << 24)
+            let mut patched = orig
+            if kind == 0 { patched = orig | (delta & 67108863) }
+            else { patched = orig | ((delta & 524287) << 5) }
+            patch_i32(code, pat, patched)
+        }
+        bi = bi + 3
+    }
+}
+
+// Compile full punk program through IR + Optimizer directly to a standalone Linux AArch64 ELF64 binary!
+fn compile_arm64_elf64(src: &VecI64, out: &mut VecI64) -> void {
+    let n = vec_len(src)
+    let mut st = vec_filled(9, 0)
+    vec_set(&mut st, 1, n)
+
+    let mut code = vec_new()
+    let mut rt_offs = vec_new()
+    emit_arm64_runtime(&mut code, &mut rt_offs)
+
+    let mut fns = vec_new()       // pairs [hash, byte_off]
+    let mut patches = vec_new()   // triples [hash, byte_off, is_tail]
+    let mut inl_meta = vec_new()
+    let mut inl_data = vec_new()
+    let mut main_off = -1
+
+    while vec_get(&st, 0) < n {
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) >= n { break }
+        let kw = read_hash(src, &mut st)
+        if kw == hash_const() {
+            while vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) != 10 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            continue
+        }
+        if kw != hash_fn() {
+            while vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) != 10 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            continue
+        }
+        let fname = read_hash(src, &mut st)
+        let mut pnames = vec_new()
+        let mut pis_refs = vec_new()
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 40 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            while vec_get(&st, 0) < n {
+                skip_ws(src, &mut st)
+                if vec_get(src, vec_get(&st, 0)) == 41 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) break }
+                let pn = read_hash(src, &mut st)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 58 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+                let isr = skip_type(src, &mut st)
+                vec_push(&mut pnames, pn)
+                vec_push(&mut pis_refs, isr)
+                skip_ws(src, &mut st)
+                if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 44 { vec_set(&mut st, 0, vec_get(&st, 0) + 1) }
+            }
+        }
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) + 1 < n && vec_get(src, vec_get(&st, 0)) == 45 && vec_get(src, vec_get(&st, 0) + 1) == 62 {
+            vec_set(&mut st, 0, vec_get(&st, 0) + 2)
+            skip_type(src, &mut st)
+        }
+        skip_ws(src, &mut st)
+        if vec_get(&st, 0) < n && vec_get(src, vec_get(&st, 0)) == 123 {
+            let foff = vec_len(&code)
+            vec_push(&mut fns, fname)
+            vec_push(&mut fns, foff)
+            if fname == hash_main() { main_off = foff }
+            let mut ir_buf = vec_new()
+            let mut ir_meta = vec_filled(6, 0)
+            vec_set(&mut ir_meta, 3, -1)
+            vec_set(&mut ir_meta, 4, -1)
+            vec_set(&mut ir_meta, 5, fname)
+            let mut ir_vars = vec_new()
+            let mut ip = 0
+            while ip < vec_len(&pnames) {
+                let pv = ir_new_vreg(&mut ir_meta)
+                ir_emit(&mut ir_buf, IR_PARAM, pv, ip, 0)
+                ir_def_var(&mut ir_vars, vec_get(&pnames, ip), pv, vec_get(&pis_refs, ip))
+                ip = ip + 1
+            }
+            vec_set(&mut st, 0, vec_get(&st, 0) + 1)
+            ir_lower_block(src, &mut st, &mut ir_vars, &mut ir_meta, &mut ir_buf)
+            if vec_get(&ir_meta, 2) == 0 {
+                opt_inline_calls(&mut ir_buf, &mut ir_meta, &inl_meta, &inl_data)
+                opt_run_all(&mut ir_buf, &mut ir_meta)
+                if fname != hash_main() && inl_can_archive(&ir_buf) == 1 {
+                    inl_archive(fname, &ir_buf, vec_get(&ir_meta, 0), vec_get(&ir_meta, 1), &mut inl_meta, &mut inl_data)
+                }
+                emit_ir_arm64(&ir_buf, &ir_meta, &rt_offs, &mut patches, &mut code)
+            }
+        }
+    }
+
+    // Patch _start -> main
+    if main_off >= 0 {
+        let bl_at = vec_get(&rt_offs, 0)
+        let d = (main_off - bl_at) / 4
+        patch_i32(&mut code, bl_at, (-1811939328) | (d & 67108863))
+    }
+
+    // Patch inter-function calls & tail calls
+    let mut pi = 0
+    while pi < vec_len(&patches) {
+        let th = vec_get(&patches, pi)
+        let at = vec_get(&patches, pi + 1)
+        let is_t = vec_get(&patches, pi + 2)
+        let mut fi = 0
+        while fi < vec_len(&fns) {
+            if vec_get(&fns, fi) == th {
+                let d = (vec_get(&fns, fi + 1) - at) / 4
+                let mut base_op = -1811939328 // bl
+                if is_t == 1 { base_op = 335544320 } // b
+                patch_i32(&mut code, at, base_op | (d & 67108863))
+                break
+            }
+            fi = fi + 2
+        }
+        pi = pi + 3
+    }
+
+    // Emit standalone Linux AArch64 ELF64 binary (e_machine = 183 = EM_AARCH64)
+    let clen = vec_len(&code)
+    let total = 120 + clen
+    let base = 4194304 // 0x400000
+    emit_u8(out, 127) emit_u8(out, 69) emit_u8(out, 76) emit_u8(out, 70)
+    emit_u8(out, 2) emit_u8(out, 1) emit_u8(out, 1) emit_u8(out, 0)
+    for z in 0..8 { emit_u8(out, 0) }
+    emit_u16(out, 2)           // ET_EXEC
+    emit_u16(out, 183)         // EM_AARCH64 (0xB7)!
+    emit_i32(out, 1)
+    emit_u64(out, base + 120)  // e_entry
+    emit_u64(out, 64)          // e_phoff
+    emit_u64(out, 0)           // e_shoff
+    emit_i32(out, 0)
+    emit_u16(out, 64) emit_u16(out, 56) emit_u16(out, 1)
+    emit_u16(out, 0) emit_u16(out, 0) emit_u16(out, 0)
+    // PT_LOAD (56 bytes)
+    emit_i32(out, 1)           // PT_LOAD
+    emit_i32(out, 7)           // PF_R|PF_W|PF_X
+    emit_u64(out, 0)
+    emit_u64(out, base)
+    emit_u64(out, base)
+    emit_u64(out, total)
+    emit_u64(out, total)
+    emit_u64(out, 4096)
+    let mut ci = 0
+    while ci < clen { emit_u8(out, vec_get(&code, ci)) ci = ci + 1 }
+}

@@ -61,24 +61,14 @@ println("Result: {} * {} = {}", a, b, a * b)
 
 ## Control Flow
 
-### `if` / `else if` / `else`
+### `if` / `else if` / `else` (Statements & Expressions!)
 
-`if` is a **statement** (not an expression):
+`if` works both as a statement AND as a clean value-returning expression (`punk 0.7.0+`):
 
 ```punk
 let score = 88
-let mut grade = 0
-
-if score >= 90 {
-    println("Grade: A")
-    grade = 4
-} else if score >= 80 {
-    println("Grade: B")
-    grade = 3
-} else {
-    println("Grade: C or below")
-    grade = 2
-}
+let grade = if score >= 90 { 4 } else if score >= 80 { 3 } else { 2 }
+println("Grade = {}", grade) // 3
 ```
 
 ### `while` Loops
@@ -105,22 +95,18 @@ while i < 20 {
 }
 ```
 
-### `for` Loops
+### `for` Loops (`start..end` and Inclusive `start..=end`)
 
-Use `for i in 0..n` for zero-based counted loops (where `n` is a literal or variable). Both `continue` (properly advancing the loop variable) and `break` work seamlessly:
+`for i in start..end` (exclusive) and `for i in start..=end` (inclusive) support arbitrary `start` and `end` expressions, plus `continue` and `break`:
 
 ```punk
-let limit = 10
-let mut odd_sum = 0
-for i in 0..limit {
-    if i % 2 == 0 { continue }
-    if i > 7 { break }
-    odd_sum += i
+let mut sum = 0
+for i in 1..=10 {
+    if i == 5 { continue }
+    sum += i
 }
-println("Odd sum 1..7 = {}", odd_sum) // 16
+println("Sum 1..=10 without 5 = {}", sum) // 50
 ```
-
-> **Tip:** When iterating from a non-zero start or a complex expression like `a + b`, use a `while` loop (`let mut i = start; while i < a + b { ...; i += 1 }`).
 
 ---
 

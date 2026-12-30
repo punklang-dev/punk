@@ -22,7 +22,12 @@ echo "=== punk Master Verification Suite (100% self-hosted) ==="
 ./punk selfhost/punk_core_check.pnk
 ./punk selfhost/punk_ext.pnk
 ./punk selfhost/punk_ir_verify.pnk
+./punk selfhost/punk_07_verify.pnk
 ./punk check selfhost/punk_ir_verify.pnk
+./punk check --json selfhost/punk_07_verify.pnk | python3 -m json.tool > /dev/null
+./punk --target=arm64 examples/bench_fib.pnk /tmp/punk_arm64_chk
+file /tmp/punk_arm64_chk | grep -q "ARM aarch64"
+rm -f /tmp/punk_arm64_chk
 ./examples/diff_test.sh
 
 # Fixed-point self-hosting verification
@@ -31,4 +36,4 @@ cmp ./punkc /tmp/punkc_fp
 rm -f /tmp/punkc_fp /tmp/rv32 /tmp/a64b /tmp/wasm /tmp/pe32 /tmp/maco /tmp/uf2b /tmp/thmb /tmp/fz1 /tmp/t65 /tmp/fpu
 
 echo ""
-echo "=== ALL 20 SUITES + CHECK + DIFFERENTIAL TEST + FIXED POINT PASSED! ==="
+echo "=== ALL 21 SUITES + CHECK --JSON + ARM64 + DIFFERENTIAL TEST + FIXED POINT PASSED! ==="

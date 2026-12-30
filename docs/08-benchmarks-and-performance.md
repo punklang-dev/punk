@@ -124,17 +124,12 @@ Thanks to general positivity dataflow + variable-stride BCE + direct SIB memory 
 
 ---
 
-## Current Language Notes (`0.6.0`)
+## Current Language Notes (`0.7.0`)
 
-1. **`if` is a statement, not an expression:**
-   ```punk
-   let mut color = 0
-   if dark == 1 { color = 1 } else { color = 2 }
-   ```
-2. **Use `while` for non-zero starts or expression bounds:**
-   `for i in 0..n` expects a literal `0` start and a simple variable/literal `n` (with full `continue` and `break` support). For `start..end` or `0..(a + b)`, use `while`.
-3. **`vec_filled(n, val)` is for `let` declarations:**
-   To reuse an existing vector, call `vec_clear(&mut v)` and push new values.
+- `if cond { a } else { b }` works both as a statement and as an expression (including `else if` chains).
+- `for i in start..end` and inclusive `for i in start..=end` work with arbitrary expressions, `continue`, and `break`.
+- Use **`ByteBuf`** (`buf_filled`, `buf_get`, `buf_set`, `buf_len`) for byte arrays / text / network packets to use **8× less RAM** than `VecI64`.
+- `vec_filled(n, val)` and `buf_filled(n, byte)` are used in `let` declarations and automatically freed via deterministic RAII on scope exit.
 
 ---
 

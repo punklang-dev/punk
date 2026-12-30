@@ -1,0 +1,79 @@
+# punk 0.7.0 — Complete Compact Reference for LLMs & AI Agents
+
+`punk` is a 100% self-hosted x86-64 / ARM64 systems programming language with **0 LLVM, 0 C, 0 libc, 0 GC**, ~1.5 ms compile times, and C/Rust-class speed via a 4-phase optimizing compiler (`ir.pnk` -> `opt.pnk` -> `regalloc.pnk` -> `ir_x86.pnk` / `ir_arm64.pnk`).
+
+## 1. Fast AI Feedback Loop (CLI)
+```bash
+./punk check --json file.pnk     # < 1.5 ms -> {"ok":true,"version":"0.7.0","bytes":1420,"errors":0}
+./punk file.pnk                  # compile & run immediately (~1.5 ms)
+./punkc file.pnk out_bin         # emit static 0-libc Linux x86-64 ELF64 binary
+./punk --target=arm64 file.pnk a # emit static 0-libc Linux ARM64 (AArch64) ELF64 binary
+./punk --target=uefi os.pnk BOOTX64.EFI # emit bare-metal x86-64 UEFI PE32+ OS binary
+./punk --target=esp32c3 fw.pnk fw.bin   # emit RISC-V RV32IM ESP32-C3 firmware
+```
+
+## 2. Core Grammar (EBNF)
+```ebnf
+program    := (import | const_decl | struct_decl | fn_decl)*
+import     := 'import' STRING
+const_decl := 'const' IDENT '=' INT
+struct_decl:= 'struct' IDENT '{' (IDENT ':' type ','?)* '}'
+fn_decl    := 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? block
+type       := 'i64' | 'f64' | 'bool' | 'void' | 'VecI64' | 'ByteBuf' | '&VecI64' | '&mut VecI64' | '&ByteBuf' | '&mut ByteBuf' | IDENT
+block      := '{' stmt* '}'
+stmt       := 'let' 'mut'? IDENT (':' type)? '=' expr
+            | IDENT ('=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=') expr
+            | IDENT '[' expr ']' ('=' | '+=' | '-=' | '*=' | '&=' | '|=' | '^=') expr
+            | 'if' expr block ('else' ('if' expr block | block))?
+            | 'while' expr block
+            | 'for' IDENT 'in' expr ('..' | '..=') expr block
+            | 'break' | 'continue' | 'return' expr?
+            | expr
+expr       := if_expr | logical_or   // precedence: || < && < == != < <= > >= < + - & | ^ << >> < * / % < unary(- ! ~)
+if_expr    := 'if' expr '{' expr '}' 'else' (if_expr | '{' expr '}')
+```
+
+## 3. Types & Memory Model (Deterministic RAII, 0 GC)
+- `i64`: default signed 64-bit integer (also used for `bool`: `true=1`, `false=0`).
+- `VecI64`: heap-allocated dynamic array of `i64` (8 B/elem), automatically freed on scope exit via `SYS_munmap`.
+  - `let mut v = vec_new()`, `let mut v = vec_filled(n, val)`, `let s = bytes("ASCII/UTF-8")`
+  - `vec_push(&mut v, x)`, `vec_pop(&mut v)`, `vec_clear(&mut v)`, `vec_len(&v)`, `v[i]` / `vec_get(&v, i)`, `v[i] = x` / `vec_set(&mut v, i, x)`
+- `ByteBuf`: packed 1-byte `u8` buffer (**8× less RAM** than `VecI64`, automatic RAII drop, bounds-checked + BCE-hoisted).
+  - `let mut b = buf_filled(n, byte_val)`, `buf_len(&b)`, `buf_get(&b, i)`, `buf_set(&mut b, i, byte_val)`
+- **Borrowing**: Pass `&v` (read-only) or `&mut v` (mutable) to functions. Never use a moved value (`E020`/`E021`). Mutate only `let mut` bindings (`E023`). Max 6 function parameters in IR fast path (System V AMD64 registers).
+
+## 4. Builtins Quick Table
+- **I/O**: `println("fmt {} {}", a, b)`, `print("{}", a)`, `sys_write_byte(fd, byte)`, `sys_read_byte(fd)`, `argc()`, `argv_read(idx, &mut vec)`, `fs_read_vpath(&path, &mut out)`, `fs_write_vpath(&path, &data)`
+- **Math/Bits**: `min(a, b)`, `max(a, b)`, `popcnt(x)`, `~x`, `f64_from_i64(x)`, `f64_to_i64(x)`, `f64_add/sub/mul/div(a, b)`
+- **System/Time**: `time_ms()`, `sleep_ms(ms)`, `assert(cond)`, `getpid()`, `rdtsc()`
+- **UEFI Bare-Metal (`--target=uefi`)**: `uefi_width()`, `uefi_height()`, `uefi_put_pixel(x, y, rgb)`, `uefi_fill_rect(x, y, w, h, rgb)`, `uefi_present()`, `uefi_read_key()`, `uefi_stall_ms(ms)`, `uefi_mouse_poll()`, `uefi_mouse_dx/dy/btn()`, `uefi_drivers()`, `uefi_time()`, `uefi_shutdown()`, `uefi_reboot()`, `uefi_mem_r8(off)`, `uefi_mem_w8(off, b)`, `uefi_fs_list(dst, max)`, `uefi_fs_read(name, dst, max)`, `uefi_fs_write(name, src, len)`, `uefi_net_mac(dst)`, `uefi_net_tx(buf, len)`, `uefi_net_rx(buf, max)`, `port_in8(p)`, `port_out8(p, v)`
+
+## 5. Compiler Optimizations (Automatic & General)
+- **Tail-Call Optimization**: `return f(args)` compiles to `jmp rel32` (x86-64) / `b rel26` (ARM64) — O(1) stack depth verified to 500,000 frames.
+- **Cost-Based Inlining**: Small leaf helpers (`<= 28` IR instructions) are automatically inlined into callers.
+- **Bounds-Check Elimination & SSE2**: Passing `&VecI64`/`&mut VecI64`/`&ByteBuf` into `while i < n` / `while i <= n` loops hoists bounds checks out of the loop and auto-vectorizes unit-stride fills and sums with 128-bit SSE2.
+
+## 6. Diagnostic Codes
+- `E001`: duplicate function | `E002`: undefined function | `E003`: undefined variable
+- `E020`–`E023`: use-after-move / borrow conflict / assign to immutable variable
+- `E030`–`E031`: type mismatch / argument count mismatch
+- Runtime traps: `101` OOB | `102` `assert` | `103` div-by-0 | `104` overflow
+
+## 7. Complete Idiomatic Example
+```punk
+fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    return if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn sum_bytes(b: &ByteBuf, n: i64) -> i64 {
+    let mut s = 0
+    for i in 0..n { s += buf_get(b, i) }
+    return s
+}
+
+fn main() {
+    let mut b = buf_filled(100, 0)
+    for i in 0..=99 { buf_set(&mut b, i, clamp(i * 3, 10, 200)) }
+    println("sum = {}", sum_bytes(&b, buf_len(&b)))
+}
+```
