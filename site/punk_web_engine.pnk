@@ -108,6 +108,36 @@ fn bench_crc32(len: i64, reps: i64) -> i64 {
     return crc
 }
 
+// Quantized Q8_0 Transformer MatMul Kernel (exact int8xint8 block dot-product)
+fn bench_q8_matmul(rows: i64, cols: i64) -> i64 {
+    let mut c = cols
+    if c > 1024 { c = 1024 }
+    // Fill activation vector x[0..c) and quantized weight tile w[1024..1024+c)
+    for i in 0..c {
+        mem_w8(i, ((i * 7 + 13) & 127))
+        mem_w8(1024 + i, ((i * 11 + 5) & 127))
+    }
+    let mut checksum = 0
+    for r in 0..rows {
+        let mut row_acc = 0
+        let rmask = (r * 3 + 1) & 15
+        let mut j = 0
+        while j + 31 < c {
+            let mut blk = 0
+            for k in 0..32 {
+                let xq = mem_r8(j + k) - 64
+                let wq = ((mem_r8(1024 + j + k) ^ rmask) & 127) - 64
+                blk += xq * wq
+            }
+            // Block scale shift (simulating Q8_0 block scale accumulation)
+            row_acc += blk >> 4
+            j += 32
+        }
+        checksum = (checksum + row_acc) & 2147483647
+    }
+    return checksum
+}
+
 // --- 2. LIVE 60 FPS RGBA CANVAS RENDERERS (FRACTAL + PLASMA) ----------------
 
 fn pack_rgba(r: i64, g: i64, b: i64) -> i64 {
@@ -119,24 +149,29 @@ fn pack_rgba(r: i64, g: i64, b: i64) -> i64 {
 }
 
 fn palette_color(it: i64, max_iter: i64, pal: i64) -> i64 {
-    if it >= max_iter { return pack_rgba(6, 10, 20) }
+    if it >= max_iter { return pack_rgba(10, 10, 11) }
     let t = (it * 255) / max_iter
     let w = (it * 13) & 255
     let wave = if w < 128 { w * 2 } else { (255 - w) * 2 }
     if pal == 0 {
-        // Punk Neon (Cyan -> Electric Blue -> Hot Magenta)
-        return pack_rgba(30 + (wave * 210) / 255, 60 + (t * 195) / 255, 130 + (wave * 125) / 255)
+        // Punk Zine (Ink Black -> Anarchy Magenta #FF1E56 -> Acid Volt #D9FF00)
+        if wave < 128 {
+            return pack_rgba(40 + (wave * 215) / 128, 12 + (t * 30) / 255, 25 + (wave * 61) / 128)
+        }
+        let u = wave - 128
+        return pack_rgba(255 - (u * 38) / 128, 30 + (u * 225) / 128, 86 - (u * 86) / 128)
     }
     if pal == 1 {
-        // Aurora Emerald
-        return pack_rgba(12 + t / 2, 70 + (wave * 180) / 255, 90 + (t * 150) / 255)
+        // Acid Volt / Chalk
+        return pack_rgba(18 + (wave * 200) / 255, 28 + (wave * 227) / 255, 14 + (t * 45) / 255)
     }
     if pal == 2 {
-        // Solar Inferno
-        return pack_rgba(100 + (t * 155) / 255, 20 + (wave * 210) / 255, 15 + (t * 60) / 255)
+        // Blood & Ink
+        return pack_rgba(65 + (t * 190) / 255, 12 + (wave * 55) / 255, 24 + (wave * 68) / 255)
     }
-    // Cyber Violet
-    return pack_rgba(70 + (wave * 175) / 255, 24 + (t * 110) / 255, 120 + (t * 135) / 255)
+    // High-Contrast Xerographic B&W
+    let g = 24 + (wave * 226) / 255
+    return pack_rgba(g, g, g - 4)
 }
 
 // Fixed-point 16.16 Mandelbrot RGBA renderer into linear memory @ 262144
@@ -191,6 +226,80 @@ fn render_plasma(w: i64, h: i64, tick: i64, pal: i64) -> i64 {
             let mix = ((v1 + v2 + 512) >> 2) & 255
             mem_w32(off, palette_color(mix, 256, pal))
             off += 4
+        }
+    }
+    return w * h
+}
+
+// 8x8 DOOM-style arena map cell (1 = Magenta Brick, 2 = Acid Volt Pillar, 0 = Open)
+fn rc_map(gx: i64, gy: i64) -> i64 {
+    if gx <= 0 || gy <= 0 || gx >= 7 || gy >= 7 { return 1 }
+    if (gx == 2 && gy == 2) || (gx == 5 && gy == 2) || (gx == 2 && gy == 5) || (gx == 5 && gy == 5) { return 2 }
+    if gx == 4 && gy == 4 { return 2 }
+    return 0
+}
+
+// Live 60 FPS DOOM-style 3D Raycaster written 100% in punk -> WASM @ 262144!
+fn render_raycast(w: i64, h: i64, angle_in: i64, tick: i64, pal: i64) -> i64 {
+    // Smooth orbital camera inside the 8x8 arena (8.8 fixed point: 1 tile = 256)
+    let px0 = 896 + (fast_sin(tick) * 2)
+    let py0 = 896 + (fast_sin(tick + 64) * 2)
+    let half_h = h / 2
+    for col in 0..w {
+        let ray_a = (angle_in + ((col - w / 2) * 44) / w) & 255
+        let dx = fast_sin(ray_a + 64)
+        let dy = fast_sin(ray_a)
+        let mut rx = px0
+        let mut ry = py0
+        let mut dist = 1
+        let mut hit = 1
+        let mut step = 0
+        while step < 96 {
+            rx += dx / 5
+            ry += dy / 5
+            dist += 1
+            let cell = rc_map(rx >> 8, ry >> 8)
+            if cell > 0 { hit = cell  break }
+            step += 1
+        }
+        let mut wall_h = (h * 11) / (dist + 1)
+        if wall_h > h { wall_h = h }
+        let y0 = half_h - wall_h / 2
+        let y1 = half_h + wall_h / 2
+        let shade = if dist > 56 { 40 } else { 255 - dist * 3 }
+        let tx = ((rx + ry) >> 4) & 7
+        for row in 0..h {
+            let mut c = 0
+            if row < y0 {
+                // Dark punk ceiling with subtle scanline
+                let g = 10 + ((half_h - row) * 14) / half_h
+                c = pack_rgba(g, g, g + 3)
+            } else if row >= y1 {
+                // Acid-tinted grid floor
+                let fd = (row - half_h) + 1
+                let fsh = (fd * 42) / half_h
+                if ((col + tick) & 15) == 0 || (row & 7) == 0 {
+                    c = pack_rgba(fsh + 16, fsh + 24, 14)
+                } else {
+                    c = pack_rgba(12 + fsh / 3, 12 + fsh / 3, 15 + fsh / 3)
+                }
+            } else {
+                // Textured wall stripe
+                let ty = ((row - y0) * 8) / (wall_h + 1)
+                let mortar = if tx == 0 || ty == 0 { 1 } else { 0 }
+                let mut s = shade
+                if mortar == 1 { s = (s * 45) / 100 }
+                if pal == 3 {
+                    c = pack_rgba(s, s, s)
+                } else if hit == 2 {
+                    // Acid Volt pillar (#D9FF00 shaded)
+                    c = pack_rgba((s * 217) / 255, s, (s * 12) / 255)
+                } else {
+                    // Anarchy Magenta wall (#FF1E56 shaded)
+                    c = pack_rgba(s, (s * 30) / 255, (s * 86) / 255)
+                }
+            }
+            mem_w32(262144 + (row * w + col) * 4, c)
         }
     }
     return w * h
