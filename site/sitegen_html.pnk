@@ -399,9 +399,9 @@ fn emit_ecosystem(b: &mut VecI64) -> void {
     w_ln(b, &e19) w_ln(b, &e20) w_ln(b, &e21) w_ln(b, &e22) w_ln(b, &e23) w_ln(b, &e24)
     w_ln(b, &e25) w_ln(b, &e26) w_ln(b, &e27) w_ln(b, &e28) w_ln(b, &e29) w_ln(b, &e30)
 
-    let c0tc = bytes("tag-sky") let c0tt = bytes("50 KB ENGINE · AGENTIC IDE · 0 LIBC") let c0ti = bytes("punkAI Studio 3.0 — Local Agentic IDE")
-    let c0p1 = bytes("Claude/Antigravity-style local desktop IDE + 50 KB 0-<code>libc</code> GGUF v3 engine (<code>Q4_K/Q6_K/Q4_0/Q8_0/F16</code>, lock-free <code>SYS_clone</code> work-stealing, AVX2 SwiGLU/RoPE/GQA) with <strong>live Internet RAG</strong>, <strong>embedded WebKit2 Browser</strong>, Project File Explorer, Code Editor &amp; Terminal.")
-    let c0p2 = bytes("Runs open models like <strong>Dolphin 3.0 Llama-3.2 3B</strong> &amp; <strong>Qwen2.5-3B Q4_K_M</strong> (~10–12 tok/s, 1.87 GB RAM, 30 ms load), <strong>Qwen2.5-0.5B</strong> at <strong>78 tok/s</strong> (358 MB RAM), and <code>stories15M</code> at <strong>516 tok/s</strong>.")
+    let c0tc = bytes("tag-sky") let c0tt = bytes("100% PURE PUNK · 0 PYTHON · 0 LIBC") let c0ti = bytes("punkAI Studio 3.0 — Native X11 AI IDE")
+    let c0p1 = bytes("100% pure-<code>punk</code> Claude/Antigravity-style native X11 desktop IDE (<strong>257 KB</strong>, 0 GTK, 0 WebKit, 0 Python) + <strong>50 KB</strong> 0-<code>libc</code> GGUF v3 AVX2 engine (<code>Q4_K/Q6_K/Q4_0/Q8_0/F16</code>) with <strong>native TLS 1.3 Browser</strong>, Project File Explorer, Code Editor &amp; Terminal.")
+    let c0p2 = bytes("Runs <strong>Dolphin 3.0 Llama-3.2 3B Libre</strong> &amp; <strong>Qwen2.5-3B Q4_K_M</strong> (~9–12 tok/s, 1.9 GB RAM, 30–46 ms load), <strong>Qwen2.5-0.5B</strong> at <strong>78 tok/s</strong> (358 MB RAM), and <code>stories15M</code> at <strong>516 tok/s</strong>.")
     let c0u = bytes("https://github.com/punklang-dev/punkAI") let c0l = bytes("Explore punkAI Studio 3.0")
     comp_eco_card(b, &c0tc, &c0tt, &c0ti, &c0p1, &c0p2, &c0u, &c0l)
 
