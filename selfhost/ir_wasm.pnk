@@ -22,12 +22,15 @@ const WIR_SEL_COND    = 72  // dst = invert (0: a!=0, 1: a==0), a = vreg, b = 0
 const WIR_SELECT      = 73  // dst = select(val_true=a, val_false=b, pending_cond)
 const WIR_MEMFILL     = 74  // dst = start_vreg, a = val_vreg, b = len_vreg
 
-const H_MEM_R8  = 678372904
-const H_MEM_W8  = 678373559
-const H_MEM_R32 = 866849203
-const H_MEM_W32 = 866935008
-const H_MEM_R64 = 866849598
-const H_MEM_W64 = 866935403
+const H_MEM_R8   = 678372904
+const H_MEM_W8   = 678373559
+const H_MEM_R32  = 866849203
+const H_MEM_W32  = 866935008
+const H_MEM_R64  = 866849598
+const H_MEM_W64  = 866935403
+const H_MEM_COPY = 524561340
+const H_MEM_FILL = 531202110
+const WASM_RODATA_BASE = 1572864
 
 fn wasm_uleb(buf: &mut VecI64, val: i64) -> void {
     let mut v = val
@@ -495,7 +498,7 @@ fn wasm_op_produces_val(op: i64, a: i64, dst: i64) -> i64 {
     if op == IR_DIV || op == IR_MOD || op == IR_DIV_IMM || op == IR_MOD_IMM { return 1 }
     if op == WIR_SELECT { return 1 }
     if op == IR_CALL {
-        if a == H_MEM_W8 || a == H_MEM_W32 || a == H_MEM_W64 { return 0 }
+        if a == H_MEM_W8 || a == H_MEM_W32 || a == H_MEM_W64 || a == H_MEM_COPY || a == H_MEM_FILL { return 0 }
         return 1
     }
     return 0
@@ -740,6 +743,25 @@ fn wasm_emit_common_inst(
             if a == H_MEM_W8 { vec_push(body, 60) vec_push(body, 0) vec_push(body, 0) }
             else if a == H_MEM_W32 { vec_push(body, 62) vec_push(body, 2) vec_push(body, 0) }
             else { vec_push(body, 55) vec_push(body, 3) vec_push(body, 0) }
+            vec_clear(call_args)
+            if op == IR_TAILCALL { wasm_i64_const(body, 0) vec_push(body, 15) }
+            else if dst >= 0 {
+                if vec_get(uses, dst) > 0 {
+                    wasm_i64_const(body, 0)
+                    wasm_lset(body, vec_get(vmap, dst))
+                }
+            }
+            return 1
+        }
+        if a == H_MEM_COPY || a == H_MEM_FILL {
+            wasm_lget(body, vec_get(vmap, vec_get(call_args, 0)))
+            vec_push(body, 167) // i32.wrap_i64
+            wasm_lget(body, vec_get(vmap, vec_get(call_args, 1)))
+            vec_push(body, 167) // i32.wrap_i64
+            wasm_lget(body, vec_get(vmap, vec_get(call_args, 2)))
+            vec_push(body, 167) // i32.wrap_i64
+            if a == H_MEM_COPY { vec_push(body, 252) vec_push(body, 10) vec_push(body, 0) vec_push(body, 0) }
+            else { vec_push(body, 252) vec_push(body, 11) vec_push(body, 0) }
             vec_clear(call_args)
             if op == IR_TAILCALL { wasm_i64_const(body, 0) vec_push(body, 15) }
             else if dst >= 0 {
@@ -1271,8 +1293,72 @@ fn emit_ir_wasm_func(
     }
 }
 
+fn wasm_push_dec(out: &mut VecI64, val: i64) -> void {
+    if val == 0 { vec_push(out, 48) return }
+    let mut digits = vec_new()
+    let mut v = val
+    while v > 0 {
+        vec_push(&mut digits, 48 + (v % 10))
+        v = v / 10
+    }
+    let mut i = vec_len(&digits) - 1
+    while i >= 0 {
+        vec_push(out, vec_get(&digits, i))
+        i = i - 1
+    }
+}
+
+// Lower UTF-8 string literals `"..."` into static WASM Data Section (ptr, len) pairs
+fn wasm_lower_strings(src_in: &VecI64, out_src: &mut VecI64, rodata: &mut VecI64) -> void {
+    let n = vec_len(src_in)
+    let mut i = 0
+    while i < n {
+        let c = vec_get(src_in, i)
+        if c == 47 && i + 1 < n && vec_get(src_in, i + 1) == 47 {
+            while i < n && vec_get(src_in, i) != 10 {
+                vec_push(out_src, vec_get(src_in, i))
+                i = i + 1
+            }
+            continue
+        }
+        if c == 34 {
+            i = i + 1
+            let start = vec_len(rodata)
+            let ptr = WASM_RODATA_BASE + start
+            while i < n && vec_get(src_in, i) != 34 {
+                let ch = vec_get(src_in, i)
+                if ch == 92 && i + 1 < n {
+                    i = i + 1
+                    let esc = vec_get(src_in, i)
+                    if esc == 110 { vec_push(rodata, 10) }
+                    else if esc == 114 { vec_push(rodata, 13) }
+                    else if esc == 116 { vec_push(rodata, 9) }
+                    else { vec_push(rodata, esc) }
+                } else {
+                    vec_push(rodata, ch)
+                }
+                i = i + 1
+            }
+            if i < n && vec_get(src_in, i) == 34 { i = i + 1 }
+            let slen = vec_len(rodata) - start
+            vec_push(rodata, 0)
+            wasm_push_dec(out_src, ptr)
+            vec_push(out_src, 44)
+            vec_push(out_src, 32)
+            wasm_push_dec(out_src, slen)
+            continue
+        }
+        vec_push(out_src, c)
+        i = i + 1
+    }
+}
+
 // Compile full punk source file into a browser-executable WebAssembly 1.0 (.wasm) module!
-fn compile_wasm_module(src: &VecI64, out: &mut VecI64) -> void {
+fn compile_wasm_module(src_raw: &VecI64, out: &mut VecI64) -> void {
+    let mut src_buf = vec_new()
+    let mut rodata = vec_new()
+    wasm_lower_strings(src_raw, &mut src_buf, &mut rodata)
+    let src = &src_buf
     let n = vec_len(src)
 
     // Pass 1: Discover all functions (hash, ASCII name span, param count, body brace pos)
@@ -1476,4 +1562,21 @@ fn compile_wasm_module(src: &VecI64, out: &mut VecI64) -> void {
 
     // Section 10: Code Section
     wasm_emit_section(out, 10, &code_sec)
+
+    // Section 11: Data Section (static UTF-8 strings at WASM_RODATA_BASE)
+    if vec_len(&rodata) > 0 {
+        let mut data_sec = vec_new()
+        wasm_uleb(&mut data_sec, 1)
+        vec_push(&mut data_sec, 0) // active segment, memory 0
+        wasm_i32_const(&mut data_sec, WASM_RODATA_BASE)
+        vec_push(&mut data_sec, 11) // end expr
+        let rlen = vec_len(&rodata)
+        wasm_uleb(&mut data_sec, rlen)
+        let mut ri = 0
+        while ri < rlen {
+            vec_push(&mut data_sec, vec_get(&rodata, ri))
+            ri = ri + 1
+        }
+        wasm_emit_section(out, 11, &data_sec)
+    }
 }

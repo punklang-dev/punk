@@ -2055,15 +2055,24 @@ fn emit_rt_builtin(code: &mut VecI64, h: i64) -> i64 {
         let tl_js = vec_len(code)
         emit_i32(code, 0)
         emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 192) // mov r8, rax (fd)
-        // Build sockaddr_in (16 bytes) for 127.0.0.1:htons(port)
+        // setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4) for instant restart
+        emit_u8(code, 106) emit_u8(code, 1)                     // push 1
+        emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 199) // mov rdi, r8
+        emit_u8(code, 190) emit_i32(code, 1)                    // SOL_SOCKET
+        emit_u8(code, 186) emit_i32(code, 2)                    // SO_REUSEADDR
+        emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 226) // mov r10, rsp
+        emit_u8(code, 65) emit_u8(code, 80)                     // push r8 (save fd)
+        emit_u8(code, 65) emit_u8(code, 184) emit_i32(code, 4)  // mov r8d, 4
+        emit_u8(code, 184) emit_i32(code, 54)                   // SYS_setsockopt
+        emit_u8(code, 15) emit_u8(code, 5)
+        emit_u8(code, 65) emit_u8(code, 88)                     // pop r8 (restore fd)
+        emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 8) // add rsp, 8
+        // Build sockaddr_in (16 bytes) for 0.0.0.0:htons(port) (INADDR_ANY)
         emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 200) // mov rax, r9
         emit_u8(code, 134) emit_u8(code, 224)                   // xchg al, ah (htons)
         emit_u8(code, 72) emit_u8(code, 193) emit_u8(code, 224) emit_u8(code, 16) // shl rax, 16
-        emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 200) emit_u8(code, 2)  // or rax, 2
-        emit_u8(code, 185) emit_i32(code, 16777343)             // mov ecx, 0x0100007f (127.0.0.1)
-        emit_u8(code, 72) emit_u8(code, 193) emit_u8(code, 225) emit_u8(code, 32) // shl rcx, 32
-        emit_u8(code, 72) emit_u8(code, 9) emit_u8(code, 200)   // or rax, rcx
-        emit_u8(code, 49) emit_u8(code, 201)                    // xor ecx, ecx
+        emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 200) emit_u8(code, 2)  // or rax, 2 (AF_INET)
+        emit_u8(code, 49) emit_u8(code, 201)                    // xor ecx, ecx (0.0.0.0 / sin_zero)
         emit_u8(code, 81)                                       // push rcx (sin_zero)
         emit_u8(code, 80)                                       // push rax
         emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 199) // mov rdi, r8
@@ -2077,7 +2086,7 @@ fn emit_rt_builtin(code: &mut VecI64, h: i64) -> i64 {
         let tl_js2 = vec_len(code)
         emit_i32(code, 0)
         emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 199) // mov rdi, r8
-        emit_u8(code, 190) emit_i32(code, 16)                   // backlog = 16
+        emit_u8(code, 190) emit_i32(code, 1024)                 // backlog = 1024
         emit_u8(code, 184) emit_i32(code, 50)                   // SYS_listen
         emit_u8(code, 15) emit_u8(code, 5)
         emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 192) // mov rax, r8 (fd)
