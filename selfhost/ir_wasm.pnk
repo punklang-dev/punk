@@ -1,13 +1,33 @@
 // ============================================================================
-// punk Native Optimizing Compiler — Phase 4C: WebAssembly 1.0 (WASM) Backend
+// punk Native Optimizing Compiler — Phase 4C: WebAssembly 1.0 Optimizing Backend
 // Compiles full multi-function optimized punk IR (ir.pnk + opt.pnk) directly
-// into valid, browser-executable WebAssembly 1.0 (.wasm) binary modules!
-// Features:
-//   - All i64 arithmetic, bitwise, shift, comparison, min/max, popcnt ops
-//   - Arbitrary CFG loops/branches via structured nested-block br_table relooper
-//   - Recursion & cross-function calls (every `fn` exported by exact ASCII name)
-//   - Exported 2 MiB linear memory ("memory") + mem_r8/w8/r32/w32/r64/w64 intrinsics
+// into high-performance, browser-executable WebAssembly 1.0 (.wasm) binaries!
+//
+// Optimization Pipeline (100% general, zero special-casing):
+//   1. wasm_opt_ifconv  : General If-Conversion (pure diamonds & guarded moves
+//                         -> branchless WASM `select` / x86 `cmov`)
+//   2. wasm_opt_memfill : General Loop-Idiom Recognizer (unit-stride byte fill
+//                         loops -> native WASM bulk-memory `memory.fill`)
+//   3. wasm_strip_dead_labels : Removes unreferenced IR_LABELs to fuse BBs
+//   4. wasm_compact_locals : Direct read-only param mapping + dense live locals
+//   5. Stackifier       : Structured CFG lowering (nested `block`/`loop`/`br`/
+//                         `br_if`, eliminating `br_table` on all reducible CFGs,
+//                         with automatic `br_table` fallback if irreducible)
+//   6. Stack Forwarding : Adjacent single-use temporary elision & `local.tee`
 // ============================================================================
+
+const WIR_SEL_JCC     = 70  // dst = cc (0..7), a = lhs_vreg, b = rhs_vreg
+const WIR_SEL_JCC_IMM = 71  // dst = cc (0..7), a = lhs_vreg, b = imm
+const WIR_SEL_COND    = 72  // dst = invert (0: a!=0, 1: a==0), a = vreg, b = 0
+const WIR_SELECT      = 73  // dst = select(val_true=a, val_false=b, pending_cond)
+const WIR_MEMFILL     = 74  // dst = start_vreg, a = val_vreg, b = len_vreg
+
+const H_MEM_R8  = 678372904
+const H_MEM_W8  = 678373559
+const H_MEM_R32 = 866849203
+const H_MEM_W32 = 866935008
+const H_MEM_R64 = 866849598
+const H_MEM_W64 = 866935403
 
 fn wasm_uleb(buf: &mut VecI64, val: i64) -> void {
     let mut v = val
@@ -56,6 +76,11 @@ fn wasm_lset(body: &mut VecI64, idx: i64) -> void {
     wasm_uleb(body, idx)
 }
 
+fn wasm_ltee(body: &mut VecI64, idx: i64) -> void {
+    vec_push(body, 34) // local.tee
+    wasm_uleb(body, idx)
+}
+
 fn wasm_i64_const(body: &mut VecI64, val: i64) -> void {
     vec_push(body, 66) // i64.const
     wasm_sleb64(body, val)
@@ -66,7 +91,7 @@ fn wasm_i32_const(body: &mut VecI64, val: i64) -> void {
     wasm_sleb64(body, val)
 }
 
-// Map punk IR condition code (0=EQ,1=NE,2=LT,3=LE,4=GT,5=GE,6=HS,7=HI) -> WASM i64 comparison opcode
+// Map punk IR condition code (0=EQ,1=NE,2=LT,3=LE,4=GT,5=GE,6=HS,7=HI) -> WASM i64 comparison
 fn wasm_cc_op(cc: i64) -> i64 {
     if cc == 0 { return 81 } // i64.eq
     if cc == 1 { return 82 } // i64.ne
@@ -88,37 +113,486 @@ fn wasm_find_fn(fn_hashes: &VecI64, h: i64) -> i64 {
     return -1
 }
 
-// Emit one IR instruction inside WASM function body
-// vreg `v` lives at WASM local `nparams + v`; `$pc` (i32) lives at `pc_loc`
-fn wasm_emit_inst(
-    body: &mut VecI64,
-    op: i64, dst: i64, a: i64, b: i64,
-    nparams: i64, pc_loc: i64, dispatch_depth: i64,
-    lbl_to_bb: &VecI64,
-    fn_hashes: &VecI64,
-    call_args: &mut VecI64
+// --- WASM-SIDE IR HELPERS ---------------------------------------------------
+
+fn wir_is_pure_alu(op: i64) -> i64 {
+    if op == IR_CONST || op == IR_MOV { return 1 }
+    if op >= IR_ADD && op <= IR_SHR {
+        if op == IR_DIV || op == IR_MOD { return 0 }
+        return 1
+    }
+    if op == IR_NEG || op == IR_NOT || op == IR_BNOT { return 1 }
+    if op >= IR_ADD_IMM && op <= IR_AND_IMM { return 1 }
+    if op >= IR_EQ && op <= IR_GE { return 1 }
+    if op == IR_OR_IMM || op == IR_XOR_IMM { return 1 }
+    if op == IR_MIN || op == IR_MAX || op == IR_POPCNT { return 1 }
+    return 0
+}
+
+fn wir_has_dst(op: i64) -> i64 {
+    if op == WIR_SELECT { return 1 }
+    if op == WIR_SEL_JCC || op == WIR_SEL_JCC_IMM || op == WIR_SEL_COND || op == WIR_MEMFILL { return 0 }
+    return ir_has_dst(op)
+}
+
+fn wir_uses_a(op: i64) -> i64 {
+    if op == WIR_SEL_JCC || op == WIR_SEL_JCC_IMM || op == WIR_SEL_COND || op == WIR_SELECT || op == WIR_MEMFILL {
+        return 1
+    }
+    return ir_op_uses_a(op)
+}
+
+fn wir_uses_b(op: i64) -> i64 {
+    if op == WIR_SEL_JCC || op == WIR_SELECT || op == WIR_MEMFILL { return 1 }
+    if op == WIR_SEL_JCC_IMM || op == WIR_SEL_COND { return 0 }
+    return ir_op_uses_b(op)
+}
+
+fn wir_count_def_use(ir: &VecI64, nv: i64, defs: &mut VecI64, uses: &mut VecI64) -> void {
+    let mut i = 0
+    while i < nv {
+        vec_set(defs, i, 0)
+        vec_set(uses, i, 0)
+        i = i + 1
+    }
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        let dst = vec_get(ir, p + 1)
+        let a = vec_get(ir, p + 2)
+        let b = vec_get(ir, p + 3)
+        if op != IR_NOP {
+            if wir_has_dst(op) == 1 && dst >= 0 && dst < nv {
+                vec_set(defs, dst, vec_get(defs, dst) + 1)
+            }
+            if op == WIR_MEMFILL && dst >= 0 && dst < nv {
+                vec_set(uses, dst, vec_get(uses, dst) + 1)
+            }
+            if wir_uses_a(op) == 1 && a >= 0 && a < nv {
+                vec_set(uses, a, vec_get(uses, a) + 1)
+            }
+            if wir_uses_b(op) == 1 && b >= 0 && b < nv {
+                vec_set(uses, b, vec_get(uses, b) + 1)
+            }
+        }
+        p = p + 4
+    }
+}
+
+fn wir_count_lbl_refs(ir: &VecI64, nl: i64, refs: &mut VecI64) -> void {
+    let mut i = 0
+    while i < nl { vec_set(refs, i, 0) i = i + 1 }
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        let op = vec_get(ir, p)
+        let mut lid = -1
+        if op == IR_JMP { lid = vec_get(ir, p + 2) }
+        else if op == IR_JZ || op == IR_JNZ { lid = vec_get(ir, p + 3) }
+        else if op == IR_JCC || op == IR_JCC_IMM { lid = vec_get(ir, p + 1) / 16 }
+        if lid >= 0 && lid < nl { vec_set(refs, lid, vec_get(refs, lid) + 1) }
+        p = p + 4
+    }
+}
+
+fn wir_next_real(ir: &VecI64, start: i64) -> i64 {
+    let n = vec_len(ir)
+    let mut p = start
+    while p < n && vec_get(ir, p) == IR_NOP { p = p + 4 }
+    return p
+}
+
+// Check if vreg `v` is read anywhere outside [lo, hi)
+fn wir_used_outside(ir: &VecI64, v: i64, lo: i64, hi: i64) -> i64 {
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        if p < lo || p >= hi {
+            let op = vec_get(ir, p)
+            if op != IR_NOP {
+                if op == WIR_MEMFILL && vec_get(ir, p + 1) == v { return 1 }
+                if wir_uses_a(op) == 1 && vec_get(ir, p + 2) == v { return 1 }
+                if wir_uses_b(op) == 1 && vec_get(ir, p + 3) == v { return 1 }
+            }
+        }
+        p = p + 4
+    }
+    return 0
+}
+
+// Check a straight-line pure arm [lo, hi) (<= 6 ops, all wir_is_pure_alu,
+// only last op writes shared `out_v`, all earlier dsts strictly local to [lo, hi)).
+// Returns last instruction offset if valid, else -1.
+fn wir_check_pure_arm(ir: &VecI64, lo: i64, hi: i64, forbid_a: i64, forbid_b: i64) -> i64 {
+    let mut cnt = 0
+    let mut last_ip = -1
+    let mut p = lo
+    while p < hi {
+        let op = vec_get(ir, p)
+        if op != IR_NOP {
+            if wir_is_pure_alu(op) == 0 { return -1 }
+            cnt = cnt + 1
+            if cnt > 6 { return -1 }
+            last_ip = p
+        }
+        p = p + 4
+    }
+    if cnt == 0 || last_ip < 0 { return -1 }
+    let out_v = vec_get(ir, last_ip + 1)
+    if out_v < 0 { return -1 }
+    p = lo
+    while p < last_ip {
+        let op = vec_get(ir, p)
+        if op != IR_NOP {
+            let d = vec_get(ir, p + 1)
+            if d == out_v || d == forbid_a || d == forbid_b { return -1 }
+            if wir_used_outside(ir, d, lo, hi) == 1 { return -1 }
+        }
+        p = p + 4
+    }
+    return last_ip
+}
+
+// --- PASS 1: GENERAL IF-CONVERSION (PURE DIAMONDS -> BRANCHLESS `select`) ---
+
+fn wasm_opt_ifconv(ir: &mut VecI64, meta: &mut VecI64) -> void {
+    let nl = vec_get(meta, 1) + 4
+    let mut lbl_refs = vec_filled(nl, 0)
+    wir_count_lbl_refs(ir, nl, &mut lbl_refs)
+
+    let mut p = 0
+    while p < vec_len(ir) {
+        let op = vec_get(ir, p)
+        if op == IR_JCC || op == IR_JCC_IMM || op == IR_JZ || op == IR_JNZ {
+            let mut l_else = -1
+            let mut cond_a = vec_get(ir, p + 2)
+            let mut cond_b = -1
+            let mut sel_op = WIR_SEL_COND
+            let mut sel_dst = 0
+            let mut sel_b = 0
+            if op == IR_JCC {
+                l_else = vec_get(ir, p + 1) / 16
+                sel_op = WIR_SEL_JCC
+                sel_dst = vec_get(ir, p + 1) % 16
+                sel_b = vec_get(ir, p + 3)
+                cond_b = sel_b
+            } else if op == IR_JCC_IMM {
+                l_else = vec_get(ir, p + 1) / 16
+                sel_op = WIR_SEL_JCC_IMM
+                sel_dst = vec_get(ir, p + 1) % 16
+                sel_b = vec_get(ir, p + 3)
+            } else if op == IR_JZ {
+                l_else = vec_get(ir, p + 3)
+                sel_op = WIR_SEL_COND
+                sel_dst = 1 // a == 0
+            } else {
+                l_else = vec_get(ir, p + 3)
+                sel_op = WIR_SEL_COND
+                sel_dst = 0 // a != 0
+            }
+
+            if l_else >= 0 && l_else < nl && vec_get(&lbl_refs, l_else) == 1 {
+                // Scan forward through `then` until IR_JMP or IR_LABEL l_else
+                let then_lo = p + 4
+                let mut scan = then_lo
+                let mut n = vec_len(ir)
+                let mut ops_seen = 0
+                let mut mode = 0 // 1 = one-sided (hit l_else), 2 = two-sided (hit JMP -> l_else)
+                let mut p_jmp = -1
+                let mut l_end = -1
+                while scan < n && ops_seen <= 8 {
+                    let sop = vec_get(ir, scan)
+                    if sop == IR_NOP { scan = scan + 4 continue }
+                    if sop == IR_LABEL && vec_get(ir, scan + 2) == l_else {
+                        mode = 1
+                        break
+                    }
+                    if sop == IR_JMP {
+                        p_jmp = scan
+                        l_end = vec_get(ir, scan + 2)
+                        let nxt = wir_next_real(ir, scan + 4)
+                        if nxt < n && vec_get(ir, nxt) == IR_LABEL && vec_get(ir, nxt + 2) == l_else {
+                            mode = 2
+                        }
+                        break
+                    }
+                    if wir_is_pure_alu(sop) == 0 { break }
+                    ops_seen = ops_seen + 1
+                    scan = scan + 4
+                }
+
+                if mode == 1 {
+                    // One-sided guarded assignment: if cond { out_v = expr }
+                    let last_t = wir_check_pure_arm(ir, then_lo, scan, cond_a, cond_b)
+                    if last_t >= 0 {
+                        let out_v = vec_get(ir, last_t + 1)
+                        let tmp_t = ir_new_vreg(meta)
+                        vec_set(ir, last_t + 1, tmp_t)
+                        // Replace branch with NOP, replace IR_LABEL l_else with WIR_SEL_* + WIR_SELECT
+                        vec_set(ir, p, IR_NOP)
+                        vec_set(ir, scan, sel_op)
+                        vec_set(ir, scan + 1, sel_dst)
+                        vec_set(ir, scan + 2, cond_a)
+                        vec_set(ir, scan + 3, sel_b)
+                        let mut ins = vec_new()
+                        ir_emit(&mut ins, WIR_SELECT, out_v, out_v, tmp_t)
+                        ir_splice_before(ir, scan + 4, &ins)
+                        vec_set(&mut lbl_refs, l_else, 0)
+                        p = scan + 8
+                        continue
+                    }
+                } else if mode == 2 && p_jmp >= 0 && l_end >= 0 && l_end < nl && l_end != l_else {
+                    let p_else = wir_next_real(ir, p_jmp + 4)
+                    let else_lo = p_else + 4
+                    let mut escan = else_lo
+                    let mut eops = 0
+                    let mut found_end = 0
+                    while escan < n && eops <= 8 {
+                        let eop = vec_get(ir, escan)
+                        if eop == IR_NOP { escan = escan + 4 continue }
+                        if eop == IR_LABEL && vec_get(ir, escan + 2) == l_end {
+                            found_end = 1
+                            break
+                        }
+                        if wir_is_pure_alu(eop) == 0 { break }
+                        eops = eops + 1
+                        escan = escan + 4
+                    }
+                    if found_end == 1 {
+                        let last_t = wir_check_pure_arm(ir, then_lo, p_jmp, cond_a, cond_b)
+                        let last_e = wir_check_pure_arm(ir, else_lo, escan, cond_a, cond_b)
+                        if last_t >= 0 && last_e >= 0 {
+                            let out_t = vec_get(ir, last_t + 1)
+                            let out_e = vec_get(ir, last_e + 1)
+                            if out_t == out_e {
+                                let tmp_t = ir_new_vreg(meta)
+                                let tmp_e = ir_new_vreg(meta)
+                                vec_set(ir, last_t + 1, tmp_t)
+                                vec_set(ir, last_e + 1, tmp_e)
+                                vec_set(ir, p, IR_NOP)
+                                vec_set(ir, p_jmp, IR_NOP)
+                                vec_set(ir, p_else, IR_NOP)
+                                let mut ins = vec_new()
+                                ir_emit(&mut ins, sel_op, sel_dst, cond_a, sel_b)
+                                ir_emit(&mut ins, WIR_SELECT, out_t, tmp_e, tmp_t)
+                                ir_splice_before(ir, escan, &ins)
+                                vec_set(&mut lbl_refs, l_else, 0)
+                                let er = vec_get(&lbl_refs, l_end) - 1
+                                vec_set(&mut lbl_refs, l_end, er)
+                                if er == 0 { vec_set(ir, escan + 8, IR_NOP) }
+                                p = escan + 8
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p = p + 4
+    }
+}
+
+// --- PASS 2: GENERAL `mem_w8` LOOP IDIOM -> WASM `memory.fill` --------------
+
+fn wasm_opt_memfill(ir: &mut VecI64, meta: &mut VecI64) -> void {
+    let nl = vec_get(meta, 1) + 4
+    let mut lbl_refs = vec_filled(nl, 0)
+    wir_count_lbl_refs(ir, nl, &mut lbl_refs)
+
+    let mut p = 0
+    while p < vec_len(ir) {
+        if vec_get(ir, p) == IR_LABEL {
+            let l_head = vec_get(ir, p + 2)
+            if l_head >= 0 && l_head < nl && vec_get(&lbl_refs, l_head) == 1 {
+                let n = vec_len(ir)
+                let p1 = wir_next_real(ir, p + 4)
+                if p1 < n && vec_get(ir, p1) == IR_JCC {
+                    let cc = vec_get(ir, p1 + 1) % 16
+                    let l_end = vec_get(ir, p1 + 1) / 16
+                    let iv = vec_get(ir, p1 + 2)
+                    let lim = vec_get(ir, p1 + 3)
+                    if (cc == 4 || cc == 5) && iv >= 0 && lim >= 0 && iv != lim {
+                        let p2 = wir_next_real(ir, p1 + 4)
+                        let p3 = wir_next_real(ir, p2 + 4)
+                        let p4 = wir_next_real(ir, p3 + 4)
+                        if p4 < n && vec_get(ir, p2) == IR_ARG && vec_get(ir, p2 + 2) == iv && vec_get(ir, p2 + 3) == 0 &&
+                           vec_get(ir, p3) == IR_ARG && vec_get(ir, p3 + 3) == 1 &&
+                           vec_get(ir, p4) == IR_CALL && vec_get(ir, p4 + 2) == H_MEM_W8 {
+                            let val_v = vec_get(ir, p3 + 2)
+                            if val_v != iv {
+                                // Skip optional unreferenced L_step label between call and iv += 1
+                                let mut p5 = wir_next_real(ir, p4 + 4)
+                                if p5 < n && vec_get(ir, p5) == IR_LABEL {
+                                    let ls = vec_get(ir, p5 + 2)
+                                    if ls >= 0 && ls < nl && vec_get(&lbl_refs, ls) == 0 {
+                                        p5 = wir_next_real(ir, p5 + 4)
+                                    }
+                                }
+                                let p6 = wir_next_real(ir, p5 + 4)
+                                let p7 = wir_next_real(ir, p6 + 4)
+                                if p7 < n && vec_get(ir, p5) == IR_ADD_IMM &&
+                                   vec_get(ir, p5 + 1) == iv && vec_get(ir, p5 + 2) == iv && vec_get(ir, p5 + 3) == 1 &&
+                                   vec_get(ir, p6) == IR_JMP && vec_get(ir, p6 + 2) == l_head &&
+                                   vec_get(ir, p7) == IR_LABEL && vec_get(ir, p7 + 2) == l_end {
+                                    // Valid unit-stride constant-value byte fill loop!
+                                    let diff_v = ir_new_vreg(meta)
+                                    let mut len_v = diff_v
+                                    let mut rep = vec_new()
+                                    ir_emit(&mut rep, IR_SUB, diff_v, lim, iv)
+                                    if cc == 4 {
+                                        len_v = ir_new_vreg(meta)
+                                        ir_emit(&mut rep, IR_ADD_IMM, len_v, diff_v, 1)
+                                    }
+                                    ir_emit(&mut rep, WIR_MEMFILL, iv, val_v, len_v)
+                                    // Clear original loop instructions [p..p6]
+                                    let mut clr = p
+                                    while clr <= p6 {
+                                        vec_set(ir, clr, IR_NOP)
+                                        clr = clr + 4
+                                    }
+                                    vec_set(&mut lbl_refs, l_head, 0)
+                                    let er = vec_get(&lbl_refs, l_end) - 1
+                                    vec_set(&mut lbl_refs, l_end, er)
+                                    if er == 0 { vec_set(ir, p7, IR_NOP) }
+                                    ir_splice_before(ir, p, &rep)
+                                    p = p + vec_len(&rep)
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p = p + 4
+    }
+}
+
+// --- PASS 3: STRIP UNREFERENCED LABELS --------------------------------------
+
+fn wasm_strip_dead_labels(ir: &mut VecI64, nl: i64) -> void {
+    let mut lbl_refs = vec_filled(nl, 0)
+    wir_count_lbl_refs(ir, nl, &mut lbl_refs)
+    let n = vec_len(ir)
+    let mut p = 0
+    while p < n {
+        if vec_get(ir, p) == IR_LABEL {
+            let lid = vec_get(ir, p + 2)
+            if lid >= 0 && lid < nl && vec_get(&lbl_refs, lid) == 0 {
+                vec_set(ir, p, IR_NOP)
+            }
+        }
+        p = p + 4
+    }
+}
+
+// --- PASS 4: DIRECT STACK-FORWARDING ANALYSIS & LOCAL COMPACTION ------------
+
+fn wasm_op_produces_val(op: i64, a: i64, dst: i64) -> i64 {
+    if dst < 0 { return 0 }
+    if wir_is_pure_alu(op) == 1 { return 1 }
+    if op == IR_DIV || op == IR_MOD || op == IR_DIV_IMM || op == IR_MOD_IMM { return 1 }
+    if op == WIR_SELECT { return 1 }
+    if op == IR_CALL {
+        if a == H_MEM_W8 || a == H_MEM_W32 || a == H_MEM_W64 { return 0 }
+        return 1
+    }
+    return 0
+}
+
+// Check if instruction at `next_ip` consumes `vreg` as its exact first stack input.
+// Returns 1 if safe to forward `vreg` directly on the WASM operand stack.
+fn wasm_next_consumes_first(ir: &VecI64, next_ip: i64, e_ip: i64, vreg: i64) -> i64 {
+    if next_ip >= e_ip || vreg < 0 { return 0 }
+    let op = vec_get(ir, next_ip)
+    let a = vec_get(ir, next_ip + 2)
+    if op == IR_MOV || op == IR_BNOT || op == IR_NOT || op == IR_POPCNT ||
+       (op >= IR_ADD && op <= IR_SHR) ||
+       (op >= IR_ADD_IMM && op <= IR_AND_IMM) ||
+       op == IR_DIV_IMM || op == IR_MOD_IMM || op == IR_OR_IMM || op == IR_XOR_IMM ||
+       (op >= IR_EQ && op <= IR_GE) ||
+       op == IR_JZ || op == IR_JNZ || op == IR_JCC || op == IR_JCC_IMM ||
+       op == IR_RET {
+        if a == vreg { return 1 }
+        return 0
+    }
+    // Single-argument call (`IR_ARG vreg, 0` immediately followed by `IR_CALL` / `IR_TAILCALL`)
+    if op == IR_ARG && a == vreg && vec_get(ir, next_ip + 3) == 0 {
+        let after = wir_next_real(ir, next_ip + 4)
+        if after < e_ip {
+            let aop = vec_get(ir, after)
+            if (aop == IR_CALL || aop == IR_TAILCALL) && vec_get(ir, after + 3) == 1 {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// --- INSTRUCTION EMITTER (USED BY BOTH STRUCTURED & FALLBACK MODES) ---------
+
+fn wasm_emit_load_v(body: &mut VecI64, vreg: i64, vmap: &VecI64, st_info: &mut VecI64) -> void {
+    // st_info[0] = on_stack_vreg (-1 if empty)
+    if vec_get(st_info, 0) == vreg && vreg >= 0 {
+        vec_set(st_info, 0, -1)
+        return
+    }
+    wasm_lget(body, vec_get(vmap, vreg))
+}
+
+fn wasm_emit_store_v(
+    body: &mut VecI64, ir: &VecI64, next_ip: i64, e_ip: i64,
+    dst: i64, vmap: &VecI64, defs: &VecI64, uses: &VecI64, st_info: &mut VecI64
 ) -> void {
-    if op == IR_NOP || op == IR_LABEL { return }
+    let can_fwd = wasm_next_consumes_first(ir, next_ip, e_ip, dst)
+    if can_fwd == 1 {
+        if vec_get(defs, dst) == 1 && vec_get(uses, dst) == 1 {
+            // Pure single-use temporary: leave directly on WASM operand stack!
+            vec_set(st_info, 0, dst)
+            return
+        }
+        // Multi-use vreg immediately read next: use local.tee!
+        wasm_ltee(body, vec_get(vmap, dst))
+        vec_set(st_info, 0, dst)
+        return
+    }
+    wasm_lset(body, vec_get(vmap, dst))
+}
+
+// Emit non-control-flow instruction (ALU, mem, calls, select, memfill, ret).
+// Returns 1 if handled, 0 if it is a branch (JMP/JZ/JNZ/JCC/JCC_IMM).
+fn wasm_emit_common_inst(
+    body: &mut VecI64, ir: &VecI64, ip: i64, e_ip: i64,
+    vmap: &VecI64, defs: &VecI64, uses: &VecI64,
+    fn_hashes: &VecI64, call_args: &mut VecI64, st_info: &mut VecI64
+) -> i64 {
+    let op = vec_get(ir, ip)
+    let dst = vec_get(ir, ip + 1)
+    let a = vec_get(ir, ip + 2)
+    let b = vec_get(ir, ip + 3)
+    let next_ip = wir_next_real(ir, ip + 4)
+
+    if op == IR_NOP || op == IR_LABEL { return 1 }
 
     if op == IR_PARAM {
         wasm_lget(body, a)
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op == IR_CONST {
         wasm_i64_const(body, a)
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op == IR_MOV {
-        wasm_lget(body, nparams + a)
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_load_v(body, a, vmap, st_info)
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
-    if op == IR_ADD || op == IR_SUB || op == IR_MUL || op == IR_DIV || op == IR_MOD ||
-       op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_SHL || op == IR_SHR {
-        wasm_lget(body, nparams + a)
-        wasm_lget(body, nparams + b)
+    if op >= IR_ADD && op <= IR_SHR {
+        wasm_emit_load_v(body, a, vmap, st_info)
+        wasm_emit_load_v(body, b, vmap, st_info)
         if op == IR_ADD { vec_push(body, 124) }
         else if op == IR_SUB { vec_push(body, 125) }
         else if op == IR_MUL { vec_push(body, 126) }
@@ -129,12 +603,11 @@ fn wasm_emit_inst(
         else if op == IR_XOR { vec_push(body, 133) }
         else if op == IR_SHL { vec_push(body, 134) }
         else { vec_push(body, 135) }
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
-    if op == IR_ADD_IMM || op == IR_MUL_IMM || op == IR_DIV_IMM || op == IR_MOD_IMM ||
-       op == IR_SHL_IMM || op == IR_SHR_IMM || op == IR_AND_IMM || op == IR_OR_IMM || op == IR_XOR_IMM {
-        wasm_lget(body, nparams + a)
+    if (op >= IR_ADD_IMM && op <= IR_AND_IMM) || op == IR_DIV_IMM || op == IR_MOD_IMM || op == IR_OR_IMM || op == IR_XOR_IMM {
+        wasm_emit_load_v(body, a, vmap, st_info)
         wasm_i64_const(body, b)
         if op == IR_ADD_IMM { vec_push(body, 124) }
         else if op == IR_MUL_IMM { vec_push(body, 126) }
@@ -145,133 +618,143 @@ fn wasm_emit_inst(
         else if op == IR_AND_IMM { vec_push(body, 131) }
         else if op == IR_OR_IMM  { vec_push(body, 132) }
         else { vec_push(body, 133) }
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op == IR_NEG {
         wasm_i64_const(body, 0)
-        wasm_lget(body, nparams + a)
+        wasm_lget(body, vec_get(vmap, a))
         vec_push(body, 125) // i64.sub
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op == IR_BNOT {
-        wasm_lget(body, nparams + a)
+        wasm_emit_load_v(body, a, vmap, st_info)
         wasm_i64_const(body, -1)
         vec_push(body, 133) // i64.xor
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op == IR_NOT {
-        wasm_lget(body, nparams + a)
+        wasm_emit_load_v(body, a, vmap, st_info)
         vec_push(body, 80)  // i64.eqz -> i32
         vec_push(body, 173) // i64.extend_i32_u
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op == IR_POPCNT {
-        wasm_lget(body, nparams + a)
+        wasm_emit_load_v(body, a, vmap, st_info)
         vec_push(body, 123) // i64.popcnt
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op == IR_MIN || op == IR_MAX {
-        wasm_lget(body, nparams + a)
-        wasm_lget(body, nparams + b)
-        wasm_lget(body, nparams + a)
-        wasm_lget(body, nparams + b)
+        wasm_lget(body, vec_get(vmap, a))
+        wasm_lget(body, vec_get(vmap, b))
+        wasm_lget(body, vec_get(vmap, a))
+        wasm_lget(body, vec_get(vmap, b))
         if op == IR_MIN { vec_push(body, 83) } else { vec_push(body, 85) }
         vec_push(body, 27) // select
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
     if op >= IR_EQ && op <= IR_GE {
-        wasm_lget(body, nparams + a)
-        wasm_lget(body, nparams + b)
+        wasm_emit_load_v(body, a, vmap, st_info)
+        wasm_emit_load_v(body, b, vmap, st_info)
         vec_push(body, wasm_cc_op(op - IR_EQ))
         vec_push(body, 173) // i64.extend_i32_u
-        wasm_lset(body, nparams + dst)
-        return
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
-    if op == IR_JMP {
-        let tgt = vec_get(lbl_to_bb, a)
-        wasm_i32_const(body, tgt)
-        wasm_lset(body, pc_loc)
-        vec_push(body, 12) // br dispatch_depth
-        wasm_uleb(body, dispatch_depth)
-        return
+    if op == WIR_SEL_JCC || op == WIR_SEL_JCC_IMM || op == WIR_SEL_COND {
+        // Save pending select condition in st_info[1..4]
+        vec_set(st_info, 1, op)
+        vec_set(st_info, 2, dst)
+        vec_set(st_info, 3, a)
+        vec_set(st_info, 4, b)
+        return 1
     }
-    if op == IR_JZ || op == IR_JNZ {
-        let tgt = vec_get(lbl_to_bb, b)
-        wasm_lget(body, nparams + a)
-        if op == IR_JZ {
-            vec_push(body, 80) // i64.eqz
+    if op == WIR_SELECT {
+        // Push val_true (a), val_false (b), then pending i32 condition -> select (0x1B)
+        wasm_lget(body, vec_get(vmap, a))
+        wasm_lget(body, vec_get(vmap, b))
+        let sop = vec_get(st_info, 1)
+        let scc = vec_get(st_info, 2)
+        let sa = vec_get(st_info, 3)
+        let sb = vec_get(st_info, 4)
+        if sop == WIR_SEL_JCC {
+            wasm_lget(body, vec_get(vmap, sa))
+            wasm_lget(body, vec_get(vmap, sb))
+            vec_push(body, wasm_cc_op(scc))
+        } else if sop == WIR_SEL_JCC_IMM {
+            wasm_lget(body, vec_get(vmap, sa))
+            wasm_i64_const(body, sb)
+            vec_push(body, wasm_cc_op(scc))
         } else {
-            wasm_i64_const(body, 0)
-            vec_push(body, 82) // i64.ne
+            wasm_lget(body, vec_get(vmap, sa))
+            if scc == 1 { vec_push(body, 80) } // i64.eqz
+            else { wasm_i64_const(body, 0) vec_push(body, 82) } // i64.ne
         }
-        vec_push(body, 4)  // if (void)
-        vec_push(body, 64)
-        wasm_i32_const(body, tgt)
-        wasm_lset(body, pc_loc)
-        vec_push(body, 12) // br (dispatch_depth + 1)
-        wasm_uleb(body, dispatch_depth + 1)
-        vec_push(body, 11) // end if
-        return
+        vec_push(body, 27) // select
+        wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info)
+        return 1
     }
-    if op == IR_JCC || op == IR_JCC_IMM {
-        let lbl = dst / 16
-        let cc = dst % 16
-        let tgt = vec_get(lbl_to_bb, lbl)
-        wasm_lget(body, nparams + a)
-        if op == IR_JCC { wasm_lget(body, nparams + b) } else { wasm_i64_const(body, b) }
-        vec_push(body, wasm_cc_op(cc))
-        vec_push(body, 4)  // if (void)
-        vec_push(body, 64)
-        wasm_i32_const(body, tgt)
-        wasm_lset(body, pc_loc)
-        vec_push(body, 12) // br (dispatch_depth + 1)
-        wasm_uleb(body, dispatch_depth + 1)
+    if op == WIR_MEMFILL {
+        // if len > 0 { memory.fill(i32(start), i32(val), i32(len)) }
+        wasm_lget(body, vec_get(vmap, b))
+        wasm_i64_const(body, 0)
+        vec_push(body, 85) // i64.gt_s
+        vec_push(body, 4) vec_push(body, 64) // if (void)
+        wasm_lget(body, vec_get(vmap, dst))
+        vec_push(body, 167) // i32.wrap_i64
+        wasm_lget(body, vec_get(vmap, a))
+        vec_push(body, 167) // i32.wrap_i64
+        wasm_lget(body, vec_get(vmap, b))
+        vec_push(body, 167) // i32.wrap_i64
+        vec_push(body, 252) vec_push(body, 11) vec_push(body, 0) // memory.fill 0
         vec_push(body, 11) // end if
-        return
+        return 1
     }
     if op == IR_ARG {
         vec_push(call_args, a)
-        return
+        return 1
     }
     if op == IR_CALL || op == IR_TAILCALL {
         let ac = vec_len(call_args)
-        // Built-in WASM linear memory intrinsics:
-        // mem_r8=678372904, mem_w8=678373559, mem_r32=866849203, mem_w32=866935008, mem_r64=866849598, mem_w64=866935403
-        if a == 678372904 || a == 866849203 || a == 866849598 {
-            wasm_lget(body, nparams + vec_get(call_args, 0))
+        if a == H_MEM_R8 || a == H_MEM_R32 || a == H_MEM_R64 {
+            wasm_emit_load_v(body, vec_get(call_args, 0), vmap, st_info)
             vec_push(body, 167) // i32.wrap_i64
-            if a == 678372904 { vec_push(body, 49) vec_push(body, 0) vec_push(body, 0) }       // i64.load8_u align=0
-            else if a == 866849203 { vec_push(body, 53) vec_push(body, 2) vec_push(body, 0) }  // i64.load32_u align=2
-            else { vec_push(body, 41) vec_push(body, 3) vec_push(body, 0) }                    // i64.load align=3
+            if a == H_MEM_R8 { vec_push(body, 49) vec_push(body, 0) vec_push(body, 0) }
+            else if a == H_MEM_R32 { vec_push(body, 53) vec_push(body, 2) vec_push(body, 0) }
+            else { vec_push(body, 41) vec_push(body, 3) vec_push(body, 0) }
             vec_clear(call_args)
             if op == IR_TAILCALL { vec_push(body, 15) }
-            else if dst >= 0 { wasm_lset(body, nparams + dst) }
+            else if dst >= 0 { wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info) }
             else { vec_push(body, 26) }
-            return
+            return 1
         }
-        if a == 678373559 || a == 866935008 || a == 866935403 {
-            wasm_lget(body, nparams + vec_get(call_args, 0))
+        if a == H_MEM_W8 || a == H_MEM_W32 || a == H_MEM_W64 {
+            wasm_lget(body, vec_get(vmap, vec_get(call_args, 0)))
             vec_push(body, 167) // i32.wrap_i64
-            wasm_lget(body, nparams + vec_get(call_args, 1))
-            if a == 678373559 { vec_push(body, 60) vec_push(body, 0) vec_push(body, 0) }       // i64.store8 (0x3C) align=0
-            else if a == 866935008 { vec_push(body, 62) vec_push(body, 2) vec_push(body, 0) }  // i64.store32 (0x3E) align=2
-            else { vec_push(body, 55) vec_push(body, 3) vec_push(body, 0) }                    // i64.store (0x37) align=3
+            wasm_lget(body, vec_get(vmap, vec_get(call_args, 1)))
+            if a == H_MEM_W8 { vec_push(body, 60) vec_push(body, 0) vec_push(body, 0) }
+            else if a == H_MEM_W32 { vec_push(body, 62) vec_push(body, 2) vec_push(body, 0) }
+            else { vec_push(body, 55) vec_push(body, 3) vec_push(body, 0) }
             vec_clear(call_args)
             if op == IR_TAILCALL { wasm_i64_const(body, 0) vec_push(body, 15) }
-            else if dst >= 0 { wasm_i64_const(body, 0) wasm_lset(body, nparams + dst) }
-            return
+            else if dst >= 0 {
+                if vec_get(uses, dst) > 0 {
+                    wasm_i64_const(body, 0)
+                    wasm_lset(body, vec_get(vmap, dst))
+                }
+            }
+            return 1
         }
 
         let fidx = wasm_find_fn(fn_hashes, a)
         let mut ai = 0
         while ai < ac {
-            wasm_lget(body, nparams + vec_get(call_args, ai))
+            wasm_emit_load_v(body, vec_get(call_args, ai), vmap, st_info)
             ai = ai + 1
         }
         vec_clear(call_args)
@@ -279,7 +762,6 @@ fn wasm_emit_inst(
             vec_push(body, 16) // call
             wasm_uleb(body, fidx)
         } else {
-            // Unknown call fallback: drop args and push 0
             let mut di = 0
             while di < ac { vec_push(body, 26) di = di + 1 }
             wasm_i64_const(body, 0)
@@ -287,32 +769,389 @@ fn wasm_emit_inst(
         if op == IR_TAILCALL {
             vec_push(body, 15) // return
         } else if dst >= 0 {
-            wasm_lset(body, nparams + dst)
+            if vec_get(uses, dst) == 0 { vec_push(body, 26) }
+            else { wasm_emit_store_v(body, ir, next_ip, e_ip, dst, vmap, defs, uses, st_info) }
         } else {
             vec_push(body, 26) // drop
         }
-        return
+        return 1
     }
     if op == IR_RET {
-        if a >= 0 { wasm_lget(body, nparams + a) } else { wasm_i64_const(body, 0) }
+        if a >= 0 { wasm_emit_load_v(body, a, vmap, st_info) } else { wasm_i64_const(body, 0) }
         vec_push(body, 15) // return
-        return
+        return 1
     }
+    return 0
 }
 
-// Compile one optimized IR function into a WebAssembly Code Section body entry
+// --- STRUCTURED STACKIFIER (NESTED `block`/`loop`/`br`/`br_if`) -------------
+
+fn wasm_scope_depth(scopes: &VecI64, kind: i64, tgt: i64) -> i64 {
+    let n = vec_len(scopes)
+    let mut idx = n - 2
+    let mut depth = 0
+    while idx >= 0 {
+        if vec_get(scopes, idx) == kind && vec_get(scopes, idx + 1) == tgt {
+            return depth
+        }
+        depth = depth + 1
+        idx = idx - 2
+    }
+    return -1
+}
+
+// Attempt structured Stackifier emission into `body_out`.
+// Returns 1 on success (reducible CFG -> zero `br_table`!), 0 if fallback needed.
+fn wasm_try_structured(
+    ir: &VecI64, bb_starts: &VecI64, lbl_to_bb: &VecI64,
+    vmap: &VecI64, defs: &VecI64, uses: &VecI64,
+    fn_hashes: &VecI64, body_out: &mut VecI64
+) -> i64 {
+    let nbb = vec_len(bb_starts) - 1
+    let mut is_loop = vec_filled(nbb, 0)
+    let mut loop_end = vec_filled(nbb, -1)
+    let mut has_fwd = vec_filled(nbb, 0)
+    let mut fwd_min = vec_filled(nbb, nbb)
+
+    // Collect all CFG branch edges (ignoring redundant trailing fallthrough JMPs)
+    let mut edge_src = vec_new()
+    let mut edge_tgt = vec_new()
+    let mut bi = 0
+    while bi < nbb {
+        let s_ip = vec_get(bb_starts, bi)
+        let e_ip = vec_get(bb_starts, bi + 1)
+        let mut ip = s_ip
+        while ip < e_ip {
+            let op = vec_get(ir, ip)
+            let mut lid = -1
+            if op == IR_JMP { lid = vec_get(ir, ip + 2) }
+            else if op == IR_JZ || op == IR_JNZ { lid = vec_get(ir, ip + 3) }
+            else if op == IR_JCC || op == IR_JCC_IMM { lid = vec_get(ir, ip + 1) / 16 }
+            if lid >= 0 {
+                let tgt = vec_get(lbl_to_bb, lid)
+                let nxt = wir_next_real(ir, ip + 4)
+                let is_fall = if op == IR_JMP && tgt == bi + 1 && nxt >= e_ip { 1 } else { 0 }
+                if is_fall == 0 {
+                    vec_push(&mut edge_src, bi)
+                    vec_push(&mut edge_tgt, tgt)
+                    if tgt <= bi {
+                        vec_set(&mut is_loop, tgt, 1)
+                        if bi > vec_get(&loop_end, tgt) { vec_set(&mut loop_end, tgt, bi) }
+                    } else {
+                        vec_set(&mut has_fwd, tgt, 1)
+                        if bi < vec_get(&fwd_min, tgt) { vec_set(&mut fwd_min, tgt, bi) }
+                    }
+                }
+            }
+            ip = ip + 4
+        }
+        bi = bi + 1
+    }
+
+    // Ensure nested loops strictly enclose inner loops
+    let mut ch = 1
+    while ch == 1 {
+        ch = 0
+        let mut h1 = 0
+        while h1 < nbb {
+            if vec_get(&is_loop, h1) == 1 {
+                let mut le1 = vec_get(&loop_end, h1)
+                let mut h2 = h1 + 1
+                while h2 <= le1 {
+                    if vec_get(&is_loop, h2) == 1 && vec_get(&loop_end, h2) > le1 {
+                        le1 = vec_get(&loop_end, h2)
+                        vec_set(&mut loop_end, h1, le1)
+                        ch = 1
+                    }
+                    h2 = h2 + 1
+                }
+            }
+            h1 = h1 + 1
+        }
+    }
+
+    // Verify reducibility (no jump from outside [h, loop_end[h]] into (h, loop_end[h]])
+    let ne = vec_len(&edge_src)
+    let mut ei = 0
+    while ei < ne {
+        let es = vec_get(&edge_src, ei)
+        let et = vec_get(&edge_tgt, ei)
+        let mut h = 0
+        while h < nbb {
+            if vec_get(&is_loop, h) == 1 {
+                let le = vec_get(&loop_end, h)
+                if et > h && et <= le && (es < h || es > le) {
+                    return 0
+                }
+            }
+            h = h + 1
+        }
+        ei = ei + 1
+    }
+
+    // Compute forward block open positions (fixpoint to prevent crossing intervals)
+    let mut blk_open = vec_filled(nbb, -1)
+    let mut t = 1
+    while t < nbb {
+        if vec_get(&has_fwd, t) == 1 { vec_set(&mut blk_open, t, vec_get(&fwd_min, t)) }
+        t = t + 1
+    }
+    ch = 1
+    while ch == 1 {
+        ch = 0
+        t = 1
+        while t < nbb {
+            if vec_get(&has_fwd, t) == 1 {
+                let mut o = vec_get(&blk_open, t)
+                // Must not cross any loop [h, le]
+                let mut h = 0
+                while h < nbb {
+                    if vec_get(&is_loop, h) == 1 {
+                        let le = vec_get(&loop_end, h)
+                        if h < o && le >= o && le < t {
+                            o = h
+                            ch = 1
+                        }
+                    }
+                    h = h + 1
+                }
+                // Must not cross any other forward block [o2, t2)
+                let mut t2 = 1
+                while t2 < t {
+                    if vec_get(&has_fwd, t2) == 1 {
+                        let o2 = vec_get(&blk_open, t2)
+                        if o2 < o && t2 > o {
+                            o = o2
+                            ch = 1
+                        }
+                    }
+                    t2 = t2 + 1
+                }
+                vec_set(&mut blk_open, t, o)
+            }
+            t = t + 1
+        }
+    }
+
+    // Emit structured WASM scopes & instructions block-by-block with strict LIFO verification
+    let mut scopes = vec_new()
+    let mut call_args = vec_new()
+    let mut st_info = vec_filled(6, -1)
+
+    bi = 0
+    while bi < nbb {
+        // 1. Close forward block targeting `bi` (must be on top of scope stack)
+        if vec_get(&has_fwd, bi) == 1 {
+            let sl = vec_len(&scopes)
+            if sl < 2 || vec_get(&scopes, sl - 2) != 0 || vec_get(&scopes, sl - 1) != bi {
+                return 0
+            }
+            vec_pop(&mut scopes)
+            vec_pop(&mut scopes)
+            vec_push(body_out, 11) // end block
+        }
+
+        let has_l = vec_get(&is_loop, bi)
+        let cur_le = vec_get(&loop_end, bi)
+
+        // 2. Open outer forward blocks starting at `bi` (with t > cur_le if loop opens here), decreasing t
+        let mut tb = nbb - 1
+        while tb > bi {
+            if vec_get(&has_fwd, tb) == 1 && vec_get(&blk_open, tb) == bi {
+                if has_l == 0 || tb > cur_le {
+                    vec_push(body_out, 2) vec_push(body_out, 64) // block (void)
+                    vec_push(&mut scopes, 0)
+                    vec_push(&mut scopes, tb)
+                }
+            }
+            tb = tb - 1
+        }
+
+        // 3. Open loop starting at `bi`
+        if has_l == 1 {
+            vec_push(body_out, 3) vec_push(body_out, 64) // loop (void)
+            vec_push(&mut scopes, 1)
+            vec_push(&mut scopes, bi)
+            // 4. Open inner forward blocks starting at `bi` with t <= cur_le, decreasing t
+            tb = cur_le
+            while tb > bi {
+                if vec_get(&has_fwd, tb) == 1 && vec_get(&blk_open, tb) == bi {
+                    vec_push(body_out, 2) vec_push(body_out, 64) // block (void)
+                    vec_push(&mut scopes, 0)
+                    vec_push(&mut scopes, tb)
+                }
+                tb = tb - 1
+            }
+        }
+
+        // 5. Emit all instructions in basic block `bi`
+        vec_set(&mut st_info, 0, -1)
+        let s_ip = vec_get(bb_starts, bi)
+        let e_ip = vec_get(bb_starts, bi + 1)
+        let mut ip = s_ip
+        while ip < e_ip {
+            let handled = wasm_emit_common_inst(body_out, ir, ip, e_ip, vmap, defs, uses, fn_hashes, &mut call_args, &mut st_info)
+            if handled == 0 {
+                let op = vec_get(ir, ip)
+                let dst = vec_get(ir, ip + 1)
+                let a = vec_get(ir, ip + 2)
+                let b = vec_get(ir, ip + 3)
+                let mut lid = -1
+                if op == IR_JMP { lid = a }
+                else if op == IR_JZ || op == IR_JNZ { lid = b }
+                else { lid = dst / 16 }
+                let tgt = vec_get(lbl_to_bb, lid)
+                let nxt = wir_next_real(ir, ip + 4)
+                if op == IR_JMP && tgt == bi + 1 && nxt >= e_ip {
+                    // Redundant fallthrough jump to immediately following BB — elide!
+                } else {
+                    let skind = if tgt <= bi { 1 } else { 0 }
+                    let depth = wasm_scope_depth(&scopes, skind, tgt)
+                    if depth < 0 { return 0 }
+                    if op == IR_JMP {
+                        vec_push(body_out, 12) // br
+                        wasm_uleb(body_out, depth)
+                    } else if op == IR_JZ {
+                        wasm_emit_load_v(body_out, a, vmap, &mut st_info)
+                        vec_push(body_out, 80) // i64.eqz
+                        vec_push(body_out, 13) // br_if
+                        wasm_uleb(body_out, depth)
+                    } else if op == IR_JNZ {
+                        wasm_emit_load_v(body_out, a, vmap, &mut st_info)
+                        wasm_i64_const(body_out, 0)
+                        vec_push(body_out, 82) // i64.ne
+                        vec_push(body_out, 13) // br_if
+                        wasm_uleb(body_out, depth)
+                    } else if op == IR_JCC || op == IR_JCC_IMM {
+                        let cc = dst % 16
+                        wasm_emit_load_v(body_out, a, vmap, &mut st_info)
+                        if op == IR_JCC { wasm_emit_load_v(body_out, b, vmap, &mut st_info) }
+                        else { wasm_i64_const(body_out, b) }
+                        vec_push(body_out, wasm_cc_op(cc))
+                        vec_push(body_out, 13) // br_if
+                        wasm_uleb(body_out, depth)
+                    }
+                }
+            }
+            ip = ip + 4
+        }
+
+        // 6. Close loops ending at `bi` (innermost first -> decreasing header `h`)
+        let mut hl = bi
+        while hl >= 0 {
+            if vec_get(&is_loop, hl) == 1 && vec_get(&loop_end, hl) == bi {
+                let sl = vec_len(&scopes)
+                if sl < 2 || vec_get(&scopes, sl - 2) != 1 || vec_get(&scopes, sl - 1) != hl {
+                    return 0
+                }
+                vec_pop(&mut scopes)
+                vec_pop(&mut scopes)
+                vec_push(body_out, 11) // end loop
+            }
+            hl = hl - 1
+        }
+        bi = bi + 1
+    }
+
+    if vec_len(&scopes) != 0 { return 0 }
+    return 1
+}
+
+// --- FALLBACK `br_table` EMITTER (ONLY IF IRREDUCIBLE CFG) ------------------
+
+fn wasm_emit_br_table_fallback(
+    ir: &VecI64, bb_starts: &VecI64, lbl_to_bb: &VecI64,
+    vmap: &VecI64, defs: &VecI64, uses: &VecI64,
+    fn_hashes: &VecI64, pc_loc: i64, body: &mut VecI64
+) -> void {
+    let nbb = vec_len(bb_starts) - 1
+    let mut call_args = vec_new()
+    let mut st_info = vec_filled(6, -1)
+
+    vec_push(body, 3) vec_push(body, 64) // loop (void)
+    let mut bi = 0
+    while bi < nbb {
+        vec_push(body, 2) vec_push(body, 64) // block (void)
+        bi = bi + 1
+    }
+    wasm_lget(body, pc_loc)
+    vec_push(body, 14) // br_table
+    wasm_uleb(body, nbb)
+    bi = 0
+    while bi < nbb { wasm_uleb(body, bi) bi = bi + 1 }
+    wasm_uleb(body, 0)
+
+    bi = 0
+    while bi < nbb {
+        vec_push(body, 11) // end block
+        let d_to_loop = nbb - 1 - bi
+        vec_set(&mut st_info, 0, -1)
+        let s_ip = vec_get(bb_starts, bi)
+        let e_ip = vec_get(bb_starts, bi + 1)
+        let mut ip = s_ip
+        while ip < e_ip {
+            let handled = wasm_emit_common_inst(body, ir, ip, e_ip, vmap, defs, uses, fn_hashes, &mut call_args, &mut st_info)
+            if handled == 0 {
+                let op = vec_get(ir, ip)
+                let dst = vec_get(ir, ip + 1)
+                let a = vec_get(ir, ip + 2)
+                let b = vec_get(ir, ip + 3)
+                if op == IR_JMP {
+                    wasm_i32_const(body, vec_get(lbl_to_bb, a))
+                    wasm_lset(body, pc_loc)
+                    vec_push(body, 12) wasm_uleb(body, d_to_loop)
+                } else if op == IR_JZ || op == IR_JNZ {
+                    wasm_emit_load_v(body, a, vmap, &mut st_info)
+                    if op == IR_JZ { vec_push(body, 80) }
+                    else { wasm_i64_const(body, 0) vec_push(body, 82) }
+                    vec_push(body, 4) vec_push(body, 64)
+                    wasm_i32_const(body, vec_get(lbl_to_bb, b))
+                    wasm_lset(body, pc_loc)
+                    vec_push(body, 12) wasm_uleb(body, d_to_loop + 1)
+                    vec_push(body, 11)
+                } else if op == IR_JCC || op == IR_JCC_IMM {
+                    let lbl = dst / 16
+                    let cc = dst % 16
+                    wasm_emit_load_v(body, a, vmap, &mut st_info)
+                    if op == IR_JCC { wasm_emit_load_v(body, b, vmap, &mut st_info) }
+                    else { wasm_i64_const(body, b) }
+                    vec_push(body, wasm_cc_op(cc))
+                    vec_push(body, 4) vec_push(body, 64)
+                    wasm_i32_const(body, vec_get(lbl_to_bb, lbl))
+                    wasm_lset(body, pc_loc)
+                    vec_push(body, 12) wasm_uleb(body, d_to_loop + 1)
+                    vec_push(body, 11)
+                }
+            }
+            ip = ip + 4
+        }
+        bi = bi + 1
+    }
+    vec_push(body, 11) // end loop
+}
+
+// --- COMPILE ONE OPTIMIZED IR FUNCTION INTO WASM CODE BODY ------------------
+
 fn emit_ir_wasm_func(
-    ir: &VecI64, meta: &VecI64, nparams: i64,
+    ir: &mut VecI64, meta: &mut VecI64, nparams: i64,
     fn_hashes: &VecI64, out_body: &mut VecI64
 ) -> void {
-    let nv = vec_get(meta, 0)
-    let nl = vec_get(meta, 1)
-    let n = vec_len(ir)
+    // Run WASM-specific optimizing passes on the IR
+    wasm_opt_ifconv(ir, meta)
+    wasm_opt_memfill(ir, meta)
+    let nl = vec_get(meta, 1) + 4
+    wasm_strip_dead_labels(ir, nl)
 
-    // Partition IR into basic blocks split at every IR_LABEL
+    let nv = vec_get(meta, 0) + 4
+    let mut defs = vec_filled(nv, 0)
+    let mut uses = vec_filled(nv, 0)
+    wir_count_def_use(ir, nv, &mut defs, &mut uses)
+
+    // Partition into basic blocks split at every live IR_LABEL
+    let n = vec_len(ir)
     let mut bb_starts = vec_new()
     vec_push(&mut bb_starts, 0)
-    let mut lbl_to_bb = vec_filled(nl + 4, 0)
+    let mut lbl_to_bb = vec_filled(nl, 0)
     let mut p = 0
     while p < n {
         if vec_get(ir, p) == IR_LABEL {
@@ -326,83 +1165,106 @@ fn emit_ir_wasm_func(
     vec_push(&mut bb_starts, n)
     let nbb = vec_len(&bb_starts) - 1
 
+    // Identify single-use temporaries that will stay on the WASM stack (zero local needed!)
+    let mut elided = vec_filled(nv, 0)
+    let mut bi = 0
+    while bi < nbb {
+        let s_ip = vec_get(&bb_starts, bi)
+        let e_ip = vec_get(&bb_starts, bi + 1)
+        let mut ip = s_ip
+        while ip < e_ip {
+            let op = vec_get(ir, ip)
+            let dst = vec_get(ir, ip + 1)
+            let a = vec_get(ir, ip + 2)
+            if wasm_op_produces_val(op, a, dst) == 1 &&
+               vec_get(&defs, dst) == 1 && vec_get(&uses, dst) == 1 {
+                let nxt = wir_next_real(ir, ip + 4)
+                if wasm_next_consumes_first(ir, nxt, e_ip, dst) == 1 {
+                    vec_set(&mut elided, dst, 1)
+                }
+            }
+            ip = ip + 4
+        }
+        bi = bi + 1
+    }
+
+    // Build dense local mapping:
+    // 1. Read-only IR_PARAM vregs map directly to incoming WASM parameter index (0 extra locals!)
+    let mut vmap = vec_filled(nv, -1)
+    p = 0
+    while p < n {
+        if vec_get(ir, p) == IR_PARAM {
+            let dst = vec_get(ir, p + 1)
+            let pidx = vec_get(ir, p + 2)
+            if dst >= 0 && dst < nv && vec_get(&defs, dst) == 1 {
+                vec_set(&mut vmap, dst, pidx)
+                vec_set(ir, p, IR_NOP)
+            }
+        }
+        p = p + 4
+    }
+    // 2. Assign dense local indices only to remaining live non-elided vregs
+    let mut live_locs = 0
+    let mut v = 0
+    while v < nv {
+        if vec_get(&vmap, v) < 0 && vec_get(&elided, v) == 0 &&
+           (vec_get(&defs, v) > 0 || vec_get(&uses, v) > 0) {
+            vec_set(&mut vmap, v, nparams + live_locs)
+            live_locs = live_locs + 1
+        }
+        v = v + 1
+    }
+
+    // Emit function body instructions first (trying structured Stackifier first!)
+    let mut instrs = vec_new()
+    let mut need_pc = 0
+    let pc_loc = nparams + live_locs
+
+    if nbb == 1 {
+        let mut call_args = vec_new()
+        let mut st_info = vec_filled(6, -1)
+        let mut ip = 0
+        while ip < n {
+            wasm_emit_common_inst(&mut instrs, ir, ip, n, &vmap, &defs, &uses, fn_hashes, &mut call_args, &mut st_info)
+            ip = ip + 4
+        }
+    } else {
+        let ok = wasm_try_structured(ir, &bb_starts, &lbl_to_bb, &vmap, &defs, &uses, fn_hashes, &mut instrs)
+        if ok == 0 {
+            vec_clear(&mut instrs)
+            need_pc = 1
+            wasm_emit_br_table_fallback(ir, &bb_starts, &lbl_to_bb, &vmap, &defs, &uses, fn_hashes, pc_loc, &mut instrs)
+        }
+    }
+
+    // Assemble final WASM function body: [local decls] + [instrs] + [i64.const 0; end]
     let mut body = vec_new()
-    // Local declarations:
-    //   group 1: nv locals of type i64 (0x7E = 126) -> indices nparams .. nparams+nv-1
-    //   group 2: 1 local of type i32 (0x7F = 127) -> $pc at index nparams+nv (only if nbb > 1)
-    let pc_loc = nparams + nv
-    if nbb > 1 {
-        if nv > 0 {
-            vec_push(&mut body, 2) // 2 local groups
-            wasm_uleb(&mut body, nv) vec_push(&mut body, 126)
+    if need_pc == 1 {
+        if live_locs > 0 {
+            vec_push(&mut body, 2)
+            wasm_uleb(&mut body, live_locs) vec_push(&mut body, 126)
             vec_push(&mut body, 1) vec_push(&mut body, 127)
         } else {
             vec_push(&mut body, 1)
             vec_push(&mut body, 1) vec_push(&mut body, 127)
         }
     } else {
-        if nv > 0 {
+        if live_locs > 0 {
             vec_push(&mut body, 1)
-            wasm_uleb(&mut body, nv) vec_push(&mut body, 126)
+            wasm_uleb(&mut body, live_locs) vec_push(&mut body, 126)
         } else {
             vec_push(&mut body, 0)
         }
     }
-
-    let mut call_args = vec_new()
-
-    if nbb == 1 {
-        let mut ip = 0
-        while ip < n {
-            wasm_emit_inst(&mut body,
-                vec_get(ir, ip), vec_get(ir, ip + 1), vec_get(ir, ip + 2), vec_get(ir, ip + 3),
-                nparams, pc_loc, 0, &lbl_to_bb, fn_hashes, &mut call_args)
-            ip = ip + 4
-        }
-    } else {
-        // Structured Relooper / br_table State Machine:
-        // (loop $dispatch (block $b_{K-1} ... (block $b_0 (local.get $pc) (br_table 0..K-1 0)) bb0 ) bb1 ... )
-        vec_push(&mut body, 3) vec_push(&mut body, 64) // loop (void)
-        let mut bi = 0
-        while bi < nbb {
-            vec_push(&mut body, 2) vec_push(&mut body, 64) // block (void)
-            bi = bi + 1
-        }
-        wasm_lget(&mut body, pc_loc)
-        vec_push(&mut body, 14) // br_table
-        wasm_uleb(&mut body, nbb)
-        bi = 0
-        while bi < nbb {
-            wasm_uleb(&mut body, bi)
-            bi = bi + 1
-        }
-        wasm_uleb(&mut body, 0) // default -> block 0
-
-        bi = 0
-        while bi < nbb {
-            vec_push(&mut body, 11) // end block $b_{bi}
-            let d_to_loop = nbb - 1 - bi
-            let s_ip = vec_get(&bb_starts, bi)
-            let e_ip = vec_get(&bb_starts, bi + 1)
-            let mut ip = s_ip
-            while ip < e_ip {
-                wasm_emit_inst(&mut body,
-                    vec_get(ir, ip), vec_get(ir, ip + 1), vec_get(ir, ip + 2), vec_get(ir, ip + 3),
-                    nparams, pc_loc, d_to_loop, &lbl_to_bb, fn_hashes, &mut call_args)
-                ip = ip + 4
-            }
-            bi = bi + 1
-        }
-        vec_push(&mut body, 11) // end loop $dispatch
-    }
-
-    // Default fallback return 0 + function end
+    let ilen = vec_len(&instrs)
+    let mut k = 0
+    while k < ilen { vec_push(&mut body, vec_get(&instrs, k)) k = k + 1 }
     wasm_i64_const(&mut body, 0)
     vec_push(&mut body, 11) // end func
 
     let blen = vec_len(&body)
     wasm_uleb(out_body, blen)
-    let mut k = 0
+    k = 0
     while k < blen {
         vec_push(out_body, vec_get(&body, k))
         k = k + 1
@@ -468,7 +1330,6 @@ fn compile_wasm_module(src: &VecI64, out: &mut VecI64) -> void {
             vec_push(&mut fn_nparams, np)
             vec_push(&mut fn_param_start, ps)
             vec_push(&mut fn_body_pos, bpos)
-            // Skip balanced function body
             let mut depth = 1
             vec_set(&mut st, 0, bpos + 1)
             while vec_get(&st, 0) < n && depth > 0 {
@@ -542,9 +1403,8 @@ fn compile_wasm_module(src: &VecI64, out: &mut VecI64) -> void {
             if fh != hash_main() && inl_can_archive(&ir_buf) == 1 {
                 inl_archive(fh, &ir_buf, vec_get(&ir_meta, 0), vec_get(&ir_meta, 1), &mut inl_meta, &mut inl_data)
             }
-            emit_ir_wasm_func(&ir_buf, &ir_meta, np, &fn_hashes, &mut code_sec)
+            emit_ir_wasm_func(&mut ir_buf, &mut ir_meta, np, &fn_hashes, &mut code_sec)
         } else {
-            // Fallback empty body returning 0
             vec_push(&mut code_sec, 4)
             vec_push(&mut code_sec, 0)
             vec_push(&mut code_sec, 66)
@@ -594,7 +1454,6 @@ fn compile_wasm_module(src: &VecI64, out: &mut VecI64) -> void {
     // Section 7: Export Section ("memory" + every punk function by exact name!)
     let mut exp_sec = vec_new()
     wasm_uleb(&mut exp_sec, nfns + 1)
-    // Export "memory" (len=6, kind=2, idx=0)
     vec_push(&mut exp_sec, 6)
     vec_push(&mut exp_sec, 109) vec_push(&mut exp_sec, 101) vec_push(&mut exp_sec, 109)
     vec_push(&mut exp_sec, 111) vec_push(&mut exp_sec, 114) vec_push(&mut exp_sec, 121)
