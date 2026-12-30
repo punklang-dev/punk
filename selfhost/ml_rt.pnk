@@ -1,0 +1,285 @@
+// ============================================================================
+// selfhost/ml_rt.pnk — punk Native Hardware ML / AVX2 + FMA / x87 Runtime
+// Zero C, Zero libc, Zero libm, Zero external libraries!
+// Emits native x86-64 AVX2 256-bit FMA tensor kernels, Q8_0 block matmul,
+// hardware x87 exp/sin/cos/pow, raw mmap file I/O, and typed pointer access.
+// ============================================================================
+
+// ml_alloc (33 B native x86-64)
+fn emit_ml_ml_alloc(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 254) emit_u8(code, 49) emit_u8(code, 255) emit_u8(code, 186) emit_u8(code, 3) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 65) emit_u8(code, 186) emit_u8(code, 34) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0)
+    emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 192) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 184) emit_u8(code, 9) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15)
+    emit_u8(code, 5)
+}
+
+// ml_mmap_file (185 B native x86-64)
+fn emit_ml_ml_mmap_file(code: &mut VecI64) -> void {
+    emit_u8(code, 83) emit_u8(code, 65) emit_u8(code, 84) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_u8(code, 8) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 79)
+    emit_u8(code, 8) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 249) emit_u8(code, 244) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 126) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 199) emit_u8(code, 193) emit_u8(code, 244) emit_u8(code, 1) emit_u8(code, 0)
+    emit_u8(code, 0) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 201) emit_u8(code, 125) emit_u8(code, 13) emit_u8(code, 67) emit_u8(code, 138) emit_u8(code, 4) emit_u8(code, 200) emit_u8(code, 66) emit_u8(code, 136) emit_u8(code, 4)
+    emit_u8(code, 12) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 193) emit_u8(code, 235) emit_u8(code, 238) emit_u8(code, 66) emit_u8(code, 198) emit_u8(code, 4) emit_u8(code, 12) emit_u8(code, 0) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 231) emit_u8(code, 49) emit_u8(code, 246)
+    emit_u8(code, 49) emit_u8(code, 210) emit_u8(code, 184) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192) emit_u8(code, 120) emit_u8(code, 95) emit_u8(code, 72) emit_u8(code, 137)
+    emit_u8(code, 195) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 223) emit_u8(code, 49) emit_u8(code, 246) emit_u8(code, 186) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 184) emit_u8(code, 8) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0)
+    emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192) emit_u8(code, 126) emit_u8(code, 60) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 196) emit_u8(code, 49) emit_u8(code, 255) emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 230) emit_u8(code, 186)
+    emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 65) emit_u8(code, 186) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 216) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 201)
+    emit_u8(code, 184) emit_u8(code, 9) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 196) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 223) emit_u8(code, 184) emit_u8(code, 3) emit_u8(code, 0)
+    emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 76) emit_u8(code, 137) emit_u8(code, 224) emit_u8(code, 72) emit_u8(code, 61) emit_u8(code, 0) emit_u8(code, 240) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 118) emit_u8(code, 16) emit_u8(code, 49)
+    emit_u8(code, 192) emit_u8(code, 235) emit_u8(code, 12) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 223) emit_u8(code, 184) emit_u8(code, 3) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 49) emit_u8(code, 192) emit_u8(code, 72)
+    emit_u8(code, 129) emit_u8(code, 196) emit_u8(code, 8) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 65) emit_u8(code, 92) emit_u8(code, 91)
+}
+
+// ml_file_size (125 B native x86-64)
+fn emit_ml_ml_file_size(code: &mut VecI64) -> void {
+    emit_u8(code, 83) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_u8(code, 8) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 79) emit_u8(code, 8) emit_u8(code, 72)
+    emit_u8(code, 129) emit_u8(code, 249) emit_u8(code, 244) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 126) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 199) emit_u8(code, 193) emit_u8(code, 244) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 69)
+    emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 201) emit_u8(code, 125) emit_u8(code, 13) emit_u8(code, 67) emit_u8(code, 138) emit_u8(code, 4) emit_u8(code, 200) emit_u8(code, 66) emit_u8(code, 136) emit_u8(code, 4) emit_u8(code, 12) emit_u8(code, 73)
+    emit_u8(code, 255) emit_u8(code, 193) emit_u8(code, 235) emit_u8(code, 238) emit_u8(code, 66) emit_u8(code, 198) emit_u8(code, 4) emit_u8(code, 12) emit_u8(code, 0) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 231) emit_u8(code, 49) emit_u8(code, 246) emit_u8(code, 49) emit_u8(code, 210)
+    emit_u8(code, 184) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192) emit_u8(code, 120) emit_u8(code, 34) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 195) emit_u8(code, 72)
+    emit_u8(code, 137) emit_u8(code, 223) emit_u8(code, 49) emit_u8(code, 246) emit_u8(code, 186) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 184) emit_u8(code, 8) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5)
+    emit_u8(code, 80) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 223) emit_u8(code, 184) emit_u8(code, 3) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 88) emit_u8(code, 235) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 199)
+    emit_u8(code, 192) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 196) emit_u8(code, 8) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 91)
+}
+
+// ml_write_file (167 B native x86-64)
+fn emit_ml_ml_write_file(code: &mut VecI64) -> void {
+    emit_u8(code, 83) emit_u8(code, 65) emit_u8(code, 84) emit_u8(code, 65) emit_u8(code, 85) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 244) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 213) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 236) emit_u8(code, 8) emit_u8(code, 2)
+    emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 76) emit_u8(code, 139) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 79) emit_u8(code, 8) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 249) emit_u8(code, 244) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0)
+    emit_u8(code, 126) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 199) emit_u8(code, 193) emit_u8(code, 244) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 201) emit_u8(code, 125)
+    emit_u8(code, 13) emit_u8(code, 67) emit_u8(code, 138) emit_u8(code, 4) emit_u8(code, 200) emit_u8(code, 66) emit_u8(code, 136) emit_u8(code, 4) emit_u8(code, 12) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 193) emit_u8(code, 235) emit_u8(code, 238) emit_u8(code, 66) emit_u8(code, 198)
+    emit_u8(code, 4) emit_u8(code, 12) emit_u8(code, 0) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 231) emit_u8(code, 190) emit_u8(code, 65) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 186) emit_u8(code, 164) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0)
+    emit_u8(code, 184) emit_u8(code, 2) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192) emit_u8(code, 120) emit_u8(code, 56) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 195) emit_u8(code, 69)
+    emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 77) emit_u8(code, 57) emit_u8(code, 233) emit_u8(code, 125) emit_u8(code, 30) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 223) emit_u8(code, 75) emit_u8(code, 141) emit_u8(code, 52) emit_u8(code, 12) emit_u8(code, 76) emit_u8(code, 137)
+    emit_u8(code, 234) emit_u8(code, 76) emit_u8(code, 41) emit_u8(code, 202) emit_u8(code, 184) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 192) emit_u8(code, 126) emit_u8(code, 5)
+    emit_u8(code, 73) emit_u8(code, 1) emit_u8(code, 193) emit_u8(code, 235) emit_u8(code, 221) emit_u8(code, 65) emit_u8(code, 81) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 223) emit_u8(code, 184) emit_u8(code, 3) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15)
+    emit_u8(code, 5) emit_u8(code, 88) emit_u8(code, 235) emit_u8(code, 7) emit_u8(code, 72) emit_u8(code, 199) emit_u8(code, 192) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 196) emit_u8(code, 8) emit_u8(code, 2)
+    emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 65) emit_u8(code, 93) emit_u8(code, 65) emit_u8(code, 92) emit_u8(code, 91)
+}
+
+// ml_time_us (57 B native x86-64)
+fn emit_ml_ml_time_us(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 236) emit_u8(code, 24) emit_u8(code, 191) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 230) emit_u8(code, 184) emit_u8(code, 228) emit_u8(code, 0) emit_u8(code, 0)
+    emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5) emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 105) emit_u8(code, 192) emit_u8(code, 64) emit_u8(code, 66) emit_u8(code, 15) emit_u8(code, 0) emit_u8(code, 73) emit_u8(code, 137)
+    emit_u8(code, 192) emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 8) emit_u8(code, 49) emit_u8(code, 210) emit_u8(code, 73) emit_u8(code, 199) emit_u8(code, 193) emit_u8(code, 232) emit_u8(code, 3) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 73)
+    emit_u8(code, 247) emit_u8(code, 241) emit_u8(code, 76) emit_u8(code, 1) emit_u8(code, 192) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 24)
+}
+
+// ml_write_buf (7 B native x86-64)
+fn emit_ml_ml_write_buf(code: &mut VecI64) -> void {
+    emit_u8(code, 184) emit_u8(code, 1) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 15) emit_u8(code, 5)
+}
+
+// ml_read_buf (4 B native x86-64)
+fn emit_ml_ml_read_buf(code: &mut VecI64) -> void {
+    emit_u8(code, 49) emit_u8(code, 192) emit_u8(code, 15) emit_u8(code, 5)
+}
+
+// ptr_r8 (4 B native x86-64)
+fn emit_ml_ptr_r8(code: &mut VecI64) -> void {
+    emit_u8(code, 15) emit_u8(code, 182) emit_u8(code, 4) emit_u8(code, 55)
+}
+
+// ptr_rs8 (5 B native x86-64)
+fn emit_ml_ptr_rs8(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 190) emit_u8(code, 4) emit_u8(code, 55)
+}
+
+// ptr_w8 (5 B native x86-64)
+fn emit_ml_ptr_w8(code: &mut VecI64) -> void {
+    emit_u8(code, 136) emit_u8(code, 20) emit_u8(code, 55) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// ptr_r32 (4 B native x86-64)
+fn emit_ml_ptr_r32(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 99) emit_u8(code, 4) emit_u8(code, 55)
+}
+
+// ptr_ru32 (3 B native x86-64)
+fn emit_ml_ptr_ru32(code: &mut VecI64) -> void {
+    emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 55)
+}
+
+// ptr_w32 (5 B native x86-64)
+fn emit_ml_ptr_w32(code: &mut VecI64) -> void {
+    emit_u8(code, 137) emit_u8(code, 20) emit_u8(code, 55) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// ptr_r64 (4 B native x86-64)
+fn emit_ml_ptr_r64(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 55)
+}
+
+// ptr_w64 (6 B native x86-64)
+fn emit_ml_ptr_w64(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 20) emit_u8(code, 55) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// ptr_rf32 (10 B native x86-64)
+fn emit_ml_ptr_rf32(code: &mut VecI64) -> void {
+    emit_u8(code, 243) emit_u8(code, 15) emit_u8(code, 90) emit_u8(code, 4) emit_u8(code, 183) emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 126) emit_u8(code, 192)
+}
+
+// ptr_wf32 (16 B native x86-64)
+fn emit_ml_ptr_wf32(code: &mut VecI64) -> void {
+    emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 110) emit_u8(code, 194) emit_u8(code, 242) emit_u8(code, 15) emit_u8(code, 90) emit_u8(code, 192) emit_u8(code, 243) emit_u8(code, 15) emit_u8(code, 17) emit_u8(code, 4) emit_u8(code, 183) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// f64_round_i64 (10 B native x86-64)
+fn emit_ml_f64_round_i64(code: &mut VecI64) -> void {
+    emit_u8(code, 102) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 110) emit_u8(code, 199) emit_u8(code, 242) emit_u8(code, 72) emit_u8(code, 15) emit_u8(code, 45) emit_u8(code, 192)
+}
+
+// f64_exp (44 B native x86-64)
+fn emit_ml_f64_exp(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 236) emit_u8(code, 16) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 60) emit_u8(code, 36) emit_u8(code, 221) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 217) emit_u8(code, 234) emit_u8(code, 222) emit_u8(code, 201) emit_u8(code, 217)
+    emit_u8(code, 192) emit_u8(code, 217) emit_u8(code, 252) emit_u8(code, 220) emit_u8(code, 233) emit_u8(code, 217) emit_u8(code, 201) emit_u8(code, 217) emit_u8(code, 240) emit_u8(code, 217) emit_u8(code, 232) emit_u8(code, 222) emit_u8(code, 193) emit_u8(code, 217) emit_u8(code, 253) emit_u8(code, 221)
+    emit_u8(code, 217) emit_u8(code, 221) emit_u8(code, 28) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 16)
+}
+
+// f64_sin (24 B native x86-64)
+fn emit_ml_f64_sin(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 236) emit_u8(code, 16) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 60) emit_u8(code, 36) emit_u8(code, 221) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 217) emit_u8(code, 254) emit_u8(code, 221) emit_u8(code, 28) emit_u8(code, 36)
+    emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 16)
+}
+
+// f64_cos (24 B native x86-64)
+fn emit_ml_f64_cos(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 236) emit_u8(code, 16) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 60) emit_u8(code, 36) emit_u8(code, 221) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 217) emit_u8(code, 255) emit_u8(code, 221) emit_u8(code, 28) emit_u8(code, 36)
+    emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 16)
+}
+
+// f64_pow (51 B native x86-64)
+fn emit_ml_f64_pow(code: &mut VecI64) -> void {
+    emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 236) emit_u8(code, 16) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 52) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 124) emit_u8(code, 36) emit_u8(code, 8) emit_u8(code, 221) emit_u8(code, 4) emit_u8(code, 36)
+    emit_u8(code, 221) emit_u8(code, 68) emit_u8(code, 36) emit_u8(code, 8) emit_u8(code, 217) emit_u8(code, 241) emit_u8(code, 217) emit_u8(code, 192) emit_u8(code, 217) emit_u8(code, 252) emit_u8(code, 220) emit_u8(code, 233) emit_u8(code, 217) emit_u8(code, 201) emit_u8(code, 217) emit_u8(code, 240)
+    emit_u8(code, 217) emit_u8(code, 232) emit_u8(code, 222) emit_u8(code, 193) emit_u8(code, 217) emit_u8(code, 253) emit_u8(code, 221) emit_u8(code, 217) emit_u8(code, 221) emit_u8(code, 28) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 139) emit_u8(code, 4) emit_u8(code, 36) emit_u8(code, 72)
+    emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 16)
+}
+
+// ml_dot_f32 (134 B native x86-64)
+fn emit_ml_ml_dot_f32(code: &mut VecI64) -> void {
+    emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 87) emit_u8(code, 192) emit_u8(code, 197) emit_u8(code, 244) emit_u8(code, 87) emit_u8(code, 201) emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 208) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 224)
+    emit_u8(code, 240) emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 193) emit_u8(code, 125) emit_u8(code, 30) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 16) emit_u8(code, 20) emit_u8(code, 143) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 16) emit_u8(code, 92) emit_u8(code, 143)
+    emit_u8(code, 32) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 109) emit_u8(code, 184) emit_u8(code, 4) emit_u8(code, 142) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 101) emit_u8(code, 184) emit_u8(code, 76) emit_u8(code, 142) emit_u8(code, 32) emit_u8(code, 72) emit_u8(code, 131)
+    emit_u8(code, 193) emit_u8(code, 16) emit_u8(code, 235) emit_u8(code, 221) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 88) emit_u8(code, 193) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 208) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 224) emit_u8(code, 248) emit_u8(code, 76)
+    emit_u8(code, 57) emit_u8(code, 193) emit_u8(code, 125) emit_u8(code, 15) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 16) emit_u8(code, 20) emit_u8(code, 143) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 109) emit_u8(code, 184) emit_u8(code, 4) emit_u8(code, 142) emit_u8(code, 72)
+    emit_u8(code, 131) emit_u8(code, 193) emit_u8(code, 8) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 193) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 88) emit_u8(code, 193) emit_u8(code, 197) emit_u8(code, 251) emit_u8(code, 124)
+    emit_u8(code, 192) emit_u8(code, 197) emit_u8(code, 251) emit_u8(code, 124) emit_u8(code, 192) emit_u8(code, 72) emit_u8(code, 57) emit_u8(code, 209) emit_u8(code, 125) emit_u8(code, 16) emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 16) emit_u8(code, 12) emit_u8(code, 143) emit_u8(code, 196)
+    emit_u8(code, 226) emit_u8(code, 113) emit_u8(code, 185) emit_u8(code, 4) emit_u8(code, 142) emit_u8(code, 72) emit_u8(code, 255) emit_u8(code, 193) emit_u8(code, 235) emit_u8(code, 235) emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 90) emit_u8(code, 192) emit_u8(code, 196) emit_u8(code, 225)
+    emit_u8(code, 249) emit_u8(code, 126) emit_u8(code, 192) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 119)
+}
+
+// ml_matmul_f32 (379 B native x86-64)
+fn emit_ml_ml_matmul_f32(code: &mut VecI64) -> void {
+    emit_u8(code, 83) emit_u8(code, 65) emit_u8(code, 84) emit_u8(code, 65) emit_u8(code, 85) emit_u8(code, 65) emit_u8(code, 86) emit_u8(code, 65) emit_u8(code, 87) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 201) emit_u8(code, 73) emit_u8(code, 193) emit_u8(code, 225) emit_u8(code, 2)
+    emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 210) emit_u8(code, 73) emit_u8(code, 141) emit_u8(code, 66) emit_u8(code, 4) emit_u8(code, 76) emit_u8(code, 57) emit_u8(code, 192) emit_u8(code, 15) emit_u8(code, 143) emit_u8(code, 237) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0)
+    emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 211) emit_u8(code, 79) emit_u8(code, 141) emit_u8(code, 36) emit_u8(code, 11) emit_u8(code, 79) emit_u8(code, 141) emit_u8(code, 44) emit_u8(code, 12) emit_u8(code, 79) emit_u8(code, 141) emit_u8(code, 116) emit_u8(code, 13) emit_u8(code, 0)
+    emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 87) emit_u8(code, 192) emit_u8(code, 197) emit_u8(code, 244) emit_u8(code, 87) emit_u8(code, 201) emit_u8(code, 197) emit_u8(code, 236) emit_u8(code, 87) emit_u8(code, 210) emit_u8(code, 197) emit_u8(code, 228) emit_u8(code, 87) emit_u8(code, 219)
+    emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 255) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 203) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 227) emit_u8(code, 248) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 223) emit_u8(code, 125) emit_u8(code, 37) emit_u8(code, 196)
+    emit_u8(code, 161) emit_u8(code, 124) emit_u8(code, 16) emit_u8(code, 36) emit_u8(code, 190) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 93) emit_u8(code, 184) emit_u8(code, 4) emit_u8(code, 187) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 93) emit_u8(code, 184) emit_u8(code, 12)
+    emit_u8(code, 188) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 93) emit_u8(code, 184) emit_u8(code, 84) emit_u8(code, 189) emit_u8(code, 0) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 93) emit_u8(code, 184) emit_u8(code, 28) emit_u8(code, 190) emit_u8(code, 73) emit_u8(code, 131)
+    emit_u8(code, 199) emit_u8(code, 8) emit_u8(code, 235) emit_u8(code, 214) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 197) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 88) emit_u8(code, 197) emit_u8(code, 197) emit_u8(code, 251)
+    emit_u8(code, 124) emit_u8(code, 192) emit_u8(code, 197) emit_u8(code, 251) emit_u8(code, 124) emit_u8(code, 192) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 205) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 240) emit_u8(code, 88) emit_u8(code, 205)
+    emit_u8(code, 197) emit_u8(code, 243) emit_u8(code, 124) emit_u8(code, 201) emit_u8(code, 197) emit_u8(code, 243) emit_u8(code, 124) emit_u8(code, 201) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 213) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 232)
+    emit_u8(code, 88) emit_u8(code, 213) emit_u8(code, 197) emit_u8(code, 235) emit_u8(code, 124) emit_u8(code, 210) emit_u8(code, 197) emit_u8(code, 235) emit_u8(code, 124) emit_u8(code, 210) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 221) emit_u8(code, 1)
+    emit_u8(code, 197) emit_u8(code, 224) emit_u8(code, 88) emit_u8(code, 221) emit_u8(code, 197) emit_u8(code, 227) emit_u8(code, 124) emit_u8(code, 219) emit_u8(code, 197) emit_u8(code, 227) emit_u8(code, 124) emit_u8(code, 219) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 207) emit_u8(code, 125)
+    emit_u8(code, 36) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 16) emit_u8(code, 36) emit_u8(code, 190) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 89) emit_u8(code, 185) emit_u8(code, 4) emit_u8(code, 187) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 89)
+    emit_u8(code, 185) emit_u8(code, 12) emit_u8(code, 188) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 89) emit_u8(code, 185) emit_u8(code, 84) emit_u8(code, 189) emit_u8(code, 0) emit_u8(code, 196) emit_u8(code, 130) emit_u8(code, 89) emit_u8(code, 185) emit_u8(code, 28) emit_u8(code, 190)
+    emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 199) emit_u8(code, 235) emit_u8(code, 215) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 17) emit_u8(code, 4) emit_u8(code, 151) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 17) emit_u8(code, 76)
+    emit_u8(code, 151) emit_u8(code, 4) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 17) emit_u8(code, 84) emit_u8(code, 151) emit_u8(code, 8) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 17) emit_u8(code, 92) emit_u8(code, 151) emit_u8(code, 12)
+    emit_u8(code, 75) emit_u8(code, 141) emit_u8(code, 20) emit_u8(code, 14) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 194) emit_u8(code, 4) emit_u8(code, 233) emit_u8(code, 6) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 77) emit_u8(code, 57) emit_u8(code, 194)
+    emit_u8(code, 125) emit_u8(code, 91) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 87) emit_u8(code, 192) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 255) emit_u8(code, 72) emit_u8(code, 137) emit_u8(code, 203) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 227) emit_u8(code, 248)
+    emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 223) emit_u8(code, 125) emit_u8(code, 18) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 124) emit_u8(code, 16) emit_u8(code, 36) emit_u8(code, 190) emit_u8(code, 196) emit_u8(code, 162) emit_u8(code, 93) emit_u8(code, 184) emit_u8(code, 4)
+    emit_u8(code, 186) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 199) emit_u8(code, 8) emit_u8(code, 235) emit_u8(code, 233) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 197) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 88)
+    emit_u8(code, 197) emit_u8(code, 197) emit_u8(code, 251) emit_u8(code, 124) emit_u8(code, 192) emit_u8(code, 197) emit_u8(code, 251) emit_u8(code, 124) emit_u8(code, 192) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 207) emit_u8(code, 125) emit_u8(code, 17) emit_u8(code, 196) emit_u8(code, 161)
+    emit_u8(code, 122) emit_u8(code, 16) emit_u8(code, 36) emit_u8(code, 190) emit_u8(code, 196) emit_u8(code, 162) emit_u8(code, 89) emit_u8(code, 185) emit_u8(code, 4) emit_u8(code, 186) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 199) emit_u8(code, 235) emit_u8(code, 234) emit_u8(code, 196)
+    emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 17) emit_u8(code, 4) emit_u8(code, 151) emit_u8(code, 76) emit_u8(code, 1) emit_u8(code, 202) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 194) emit_u8(code, 235) emit_u8(code, 160) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 119)
+    emit_u8(code, 65) emit_u8(code, 95) emit_u8(code, 65) emit_u8(code, 94) emit_u8(code, 65) emit_u8(code, 93) emit_u8(code, 65) emit_u8(code, 92) emit_u8(code, 91) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// ml_matmul_q8 (149 B native x86-64)
+fn emit_ml_ml_matmul_q8(code: &mut VecI64) -> void {
+    emit_u8(code, 83) emit_u8(code, 65) emit_u8(code, 84) emit_u8(code, 65) emit_u8(code, 85) emit_u8(code, 72) emit_u8(code, 193) emit_u8(code, 233) emit_u8(code, 5) emit_u8(code, 76) emit_u8(code, 107) emit_u8(code, 201) emit_u8(code, 36) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 210)
+    emit_u8(code, 77) emit_u8(code, 57) emit_u8(code, 194) emit_u8(code, 125) emit_u8(code, 118) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 87) emit_u8(code, 192) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 243) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 212) emit_u8(code, 73)
+    emit_u8(code, 137) emit_u8(code, 205) emit_u8(code, 77) emit_u8(code, 133) emit_u8(code, 237) emit_u8(code, 116) emit_u8(code, 86) emit_u8(code, 196) emit_u8(code, 194) emit_u8(code, 125) emit_u8(code, 32) emit_u8(code, 75) emit_u8(code, 4) emit_u8(code, 196) emit_u8(code, 194) emit_u8(code, 125)
+    emit_u8(code, 32) emit_u8(code, 84) emit_u8(code, 36) emit_u8(code, 4) emit_u8(code, 197) emit_u8(code, 245) emit_u8(code, 245) emit_u8(code, 202) emit_u8(code, 196) emit_u8(code, 194) emit_u8(code, 125) emit_u8(code, 32) emit_u8(code, 91) emit_u8(code, 20) emit_u8(code, 196) emit_u8(code, 194)
+    emit_u8(code, 125) emit_u8(code, 32) emit_u8(code, 100) emit_u8(code, 36) emit_u8(code, 20) emit_u8(code, 197) emit_u8(code, 229) emit_u8(code, 245) emit_u8(code, 220) emit_u8(code, 197) emit_u8(code, 245) emit_u8(code, 254) emit_u8(code, 203) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125)
+    emit_u8(code, 57) emit_u8(code, 202) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 241) emit_u8(code, 254) emit_u8(code, 202) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 113) emit_u8(code, 2) emit_u8(code, 201) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 113) emit_u8(code, 2)
+    emit_u8(code, 201) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 91) emit_u8(code, 201) emit_u8(code, 196) emit_u8(code, 193) emit_u8(code, 114) emit_u8(code, 89) emit_u8(code, 19) emit_u8(code, 196) emit_u8(code, 194) emit_u8(code, 105) emit_u8(code, 185) emit_u8(code, 4) emit_u8(code, 36)
+    emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 195) emit_u8(code, 36) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 196) emit_u8(code, 36) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 205) emit_u8(code, 235) emit_u8(code, 165) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122)
+    emit_u8(code, 17) emit_u8(code, 4) emit_u8(code, 151) emit_u8(code, 76) emit_u8(code, 1) emit_u8(code, 202) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 194) emit_u8(code, 235) emit_u8(code, 133) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 119) emit_u8(code, 65) emit_u8(code, 93)
+    emit_u8(code, 65) emit_u8(code, 92) emit_u8(code, 91) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// ml_axpy_f32 (86 B native x86-64)
+fn emit_ml_ml_axpy_f32(code: &mut VecI64) -> void {
+    emit_u8(code, 196) emit_u8(code, 225) emit_u8(code, 249) emit_u8(code, 110) emit_u8(code, 194) emit_u8(code, 197) emit_u8(code, 251) emit_u8(code, 90) emit_u8(code, 192) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 125) emit_u8(code, 24) emit_u8(code, 192) emit_u8(code, 69) emit_u8(code, 49)
+    emit_u8(code, 192) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 201) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 225) emit_u8(code, 248) emit_u8(code, 77) emit_u8(code, 57) emit_u8(code, 200) emit_u8(code, 125) emit_u8(code, 24) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 124)
+    emit_u8(code, 16) emit_u8(code, 12) emit_u8(code, 135) emit_u8(code, 196) emit_u8(code, 162) emit_u8(code, 125) emit_u8(code, 184) emit_u8(code, 12) emit_u8(code, 134) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 124) emit_u8(code, 17) emit_u8(code, 12) emit_u8(code, 135) emit_u8(code, 73)
+    emit_u8(code, 131) emit_u8(code, 192) emit_u8(code, 8) emit_u8(code, 235) emit_u8(code, 227) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 200) emit_u8(code, 125) emit_u8(code, 23) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 16) emit_u8(code, 12) emit_u8(code, 135)
+    emit_u8(code, 196) emit_u8(code, 162) emit_u8(code, 121) emit_u8(code, 185) emit_u8(code, 12) emit_u8(code, 134) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 17) emit_u8(code, 12) emit_u8(code, 135) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 192) emit_u8(code, 235)
+    emit_u8(code, 228) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 119) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// ml_rmsnorm_f32 (192 B native x86-64)
+fn emit_ml_ml_rmsnorm_f32(code: &mut VecI64) -> void {
+    emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 87) emit_u8(code, 192) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 192) emit_u8(code, 73) emit_u8(code, 137) emit_u8(code, 201) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 225) emit_u8(code, 248) emit_u8(code, 77) emit_u8(code, 57)
+    emit_u8(code, 200) emit_u8(code, 125) emit_u8(code, 17) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 124) emit_u8(code, 16) emit_u8(code, 12) emit_u8(code, 134) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 117) emit_u8(code, 184) emit_u8(code, 193) emit_u8(code, 73) emit_u8(code, 131)
+    emit_u8(code, 192) emit_u8(code, 8) emit_u8(code, 235) emit_u8(code, 234) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 193) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 88) emit_u8(code, 193) emit_u8(code, 197) emit_u8(code, 251)
+    emit_u8(code, 124) emit_u8(code, 192) emit_u8(code, 197) emit_u8(code, 251) emit_u8(code, 124) emit_u8(code, 192) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 200) emit_u8(code, 125) emit_u8(code, 16) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 16) emit_u8(code, 12)
+    emit_u8(code, 134) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 113) emit_u8(code, 185) emit_u8(code, 193) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 192) emit_u8(code, 235) emit_u8(code, 235) emit_u8(code, 196) emit_u8(code, 225) emit_u8(code, 242) emit_u8(code, 42) emit_u8(code, 201)
+    emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 94) emit_u8(code, 193) emit_u8(code, 184) emit_u8(code, 172) emit_u8(code, 197) emit_u8(code, 39) emit_u8(code, 55) emit_u8(code, 197) emit_u8(code, 249) emit_u8(code, 110) emit_u8(code, 208) emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 88)
+    emit_u8(code, 194) emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 81) emit_u8(code, 192) emit_u8(code, 184) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 128) emit_u8(code, 63) emit_u8(code, 197) emit_u8(code, 249) emit_u8(code, 110) emit_u8(code, 208) emit_u8(code, 197) emit_u8(code, 234)
+    emit_u8(code, 94) emit_u8(code, 192) emit_u8(code, 196) emit_u8(code, 226) emit_u8(code, 125) emit_u8(code, 24) emit_u8(code, 192) emit_u8(code, 69) emit_u8(code, 49) emit_u8(code, 192) emit_u8(code, 77) emit_u8(code, 57) emit_u8(code, 200) emit_u8(code, 125) emit_u8(code, 28) emit_u8(code, 196)
+    emit_u8(code, 161) emit_u8(code, 124) emit_u8(code, 16) emit_u8(code, 12) emit_u8(code, 134) emit_u8(code, 197) emit_u8(code, 244) emit_u8(code, 89) emit_u8(code, 200) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 116) emit_u8(code, 89) emit_u8(code, 12) emit_u8(code, 130) emit_u8(code, 196)
+    emit_u8(code, 161) emit_u8(code, 124) emit_u8(code, 17) emit_u8(code, 12) emit_u8(code, 135) emit_u8(code, 73) emit_u8(code, 131) emit_u8(code, 192) emit_u8(code, 8) emit_u8(code, 235) emit_u8(code, 223) emit_u8(code, 73) emit_u8(code, 57) emit_u8(code, 200) emit_u8(code, 125) emit_u8(code, 27)
+    emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 16) emit_u8(code, 12) emit_u8(code, 134) emit_u8(code, 197) emit_u8(code, 242) emit_u8(code, 89) emit_u8(code, 200) emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 114) emit_u8(code, 89) emit_u8(code, 12) emit_u8(code, 130)
+    emit_u8(code, 196) emit_u8(code, 161) emit_u8(code, 122) emit_u8(code, 17) emit_u8(code, 12) emit_u8(code, 135) emit_u8(code, 73) emit_u8(code, 255) emit_u8(code, 192) emit_u8(code, 235) emit_u8(code, 224) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 119) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+// ml_quantize_q8 (189 B native x86-64)
+fn emit_ml_ml_quantize_q8(code: &mut VecI64) -> void {
+    emit_u8(code, 83) emit_u8(code, 72) emit_u8(code, 193) emit_u8(code, 234) emit_u8(code, 5) emit_u8(code, 184) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 127) emit_u8(code, 197) emit_u8(code, 249) emit_u8(code, 110) emit_u8(code, 240) emit_u8(code, 196) emit_u8(code, 226)
+    emit_u8(code, 125) emit_u8(code, 24) emit_u8(code, 246) emit_u8(code, 184) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 254) emit_u8(code, 66) emit_u8(code, 197) emit_u8(code, 249) emit_u8(code, 110) emit_u8(code, 248) emit_u8(code, 72) emit_u8(code, 133) emit_u8(code, 210) emit_u8(code, 15)
+    emit_u8(code, 132) emit_u8(code, 146) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 16) emit_u8(code, 6) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 84) emit_u8(code, 198) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 16)
+    emit_u8(code, 78) emit_u8(code, 32) emit_u8(code, 197) emit_u8(code, 244) emit_u8(code, 84) emit_u8(code, 206) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 95) emit_u8(code, 193) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 16) emit_u8(code, 86) emit_u8(code, 64) emit_u8(code, 197)
+    emit_u8(code, 236) emit_u8(code, 84) emit_u8(code, 214) emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 16) emit_u8(code, 94) emit_u8(code, 96) emit_u8(code, 197) emit_u8(code, 228) emit_u8(code, 84) emit_u8(code, 222) emit_u8(code, 197) emit_u8(code, 236) emit_u8(code, 95) emit_u8(code, 211)
+    emit_u8(code, 197) emit_u8(code, 252) emit_u8(code, 95) emit_u8(code, 194) emit_u8(code, 196) emit_u8(code, 227) emit_u8(code, 125) emit_u8(code, 25) emit_u8(code, 193) emit_u8(code, 1) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 95) emit_u8(code, 193) emit_u8(code, 197) emit_u8(code, 249)
+    emit_u8(code, 112) emit_u8(code, 200) emit_u8(code, 78) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 95) emit_u8(code, 193) emit_u8(code, 197) emit_u8(code, 249) emit_u8(code, 112) emit_u8(code, 200) emit_u8(code, 177) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 95) emit_u8(code, 193)
+    emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 94) emit_u8(code, 207) emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 17) emit_u8(code, 15) emit_u8(code, 197) emit_u8(code, 232) emit_u8(code, 87) emit_u8(code, 210) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 46) emit_u8(code, 194)
+    emit_u8(code, 118) emit_u8(code, 4) emit_u8(code, 197) emit_u8(code, 194) emit_u8(code, 94) emit_u8(code, 208) emit_u8(code, 49) emit_u8(code, 201) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 249) emit_u8(code, 32) emit_u8(code, 125) emit_u8(code, 22) emit_u8(code, 197) emit_u8(code, 250)
+    emit_u8(code, 16) emit_u8(code, 28) emit_u8(code, 142) emit_u8(code, 197) emit_u8(code, 226) emit_u8(code, 89) emit_u8(code, 218) emit_u8(code, 197) emit_u8(code, 250) emit_u8(code, 45) emit_u8(code, 195) emit_u8(code, 136) emit_u8(code, 68) emit_u8(code, 15) emit_u8(code, 4) emit_u8(code, 72)
+    emit_u8(code, 255) emit_u8(code, 193) emit_u8(code, 235) emit_u8(code, 228) emit_u8(code, 72) emit_u8(code, 131) emit_u8(code, 199) emit_u8(code, 36) emit_u8(code, 72) emit_u8(code, 129) emit_u8(code, 198) emit_u8(code, 128) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 0) emit_u8(code, 72)
+    emit_u8(code, 255) emit_u8(code, 202) emit_u8(code, 233) emit_u8(code, 101) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 255) emit_u8(code, 197) emit_u8(code, 248) emit_u8(code, 119) emit_u8(code, 91) emit_u8(code, 49) emit_u8(code, 192)
+}
+
+fn emit_ml_builtin(code: &mut VecI64, h: i64) -> i64 {
+    if h == 412653352 { emit_ml_ml_alloc(code) return 1 } // ml_alloc
+    if h == 262117967 { emit_ml_ml_mmap_file(code) return 1 } // ml_mmap_file
+    if h == 458830497 { emit_ml_ml_file_size(code) return 1 } // ml_file_size
+    if h == 728351724 { emit_ml_ml_write_file(code) return 1 } // ml_write_file
+    if h == 426690937 { emit_ml_ml_time_us(code) return 1 } // ml_time_us
+    if h == 341370723 { emit_ml_ml_write_buf(code) return 1 } // ml_write_buf
+    if h == 760845816 { emit_ml_ml_read_buf(code) return 1 } // ml_read_buf
+    if h == 845580287 { emit_ml_ptr_r8(code) return 1 } // ptr_r8
+    if h == 771024612 { emit_ml_ptr_rs8(code) return 1 } // ptr_rs8
+    if h == 845580942 { emit_ml_ptr_w8(code) return 1 } // ptr_w8
+    if h == 771016222 { emit_ml_ptr_r32(code) return 1 } // ptr_r32
+    if h == 4257182 { emit_ml_ptr_ru32(code) return 1 } // ptr_ru32
+    if h == 771102027 { emit_ml_ptr_w32(code) return 1 } // ptr_w32
+    if h == 771016617 { emit_ml_ptr_r64(code) return 1 } // ptr_r64
+    if h == 771102422 { emit_ml_ptr_w64(code) return 1 } // ptr_w64
+    if h == 3999767 { emit_ml_ptr_rf32(code) return 1 } // ptr_rf32
+    if h == 15240222 { emit_ml_ptr_wf32(code) return 1 } // ptr_wf32
+    if h == 954894703 { emit_ml_f64_round_i64(code) return 1 } // f64_round_i64
+    if h == 452376599 { emit_ml_f64_exp(code) return 1 } // f64_exp
+    if h == 452614886 { emit_ml_f64_sin(code) return 1 } // f64_sin
+    if h == 452341101 { emit_ml_f64_cos(code) return 1 } // f64_cos
+    if h == 452564198 { emit_ml_f64_pow(code) return 1 } // f64_pow
+    if h == 342007067 { emit_ml_ml_dot_f32(code) return 1 } // ml_dot_f32
+    if h == 476625477 { emit_ml_ml_matmul_f32(code) return 1 } // ml_matmul_f32
+    if h == 957838288 { emit_ml_ml_matmul_q8(code) return 1 } // ml_matmul_q8
+    if h == 493285605 { emit_ml_ml_axpy_f32(code) return 1 } // ml_axpy_f32
+    if h == 83500697 { emit_ml_ml_rmsnorm_f32(code) return 1 } // ml_rmsnorm_f32
+    if h == 50159265 { emit_ml_ml_quantize_q8(code) return 1 } // ml_quantize_q8
+    return 0
+}
